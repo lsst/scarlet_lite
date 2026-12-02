@@ -24,7 +24,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from math import comb, log
-from typing import Sequence, cast
+from typing import Sequence
 
 import numpy as np
 from deprecated.sphinx import deprecated  # type: ignore
@@ -388,14 +388,14 @@ def detect_footprints(
 
 
 # Record type for a peak candidate: one local maximum in one plane
-# (band, scale) of the significance map that survived the plane's
+# (band, template) of the significance map that survived the plane's
 # contrast-limited watershed.
 CANDIDATE_DTYPE = np.dtype(
     [
         ("y", int),
         ("x", int),
         ("band", int),
-        ("scale", int),
+        ("template", int),
         ("flux", float),
         ("saddle", float),
         ("position", int),
@@ -408,11 +408,11 @@ POSITION_DTYPE = np.dtype(
     [
         ("y", int),
         ("x", int),
-        ("scale", int),
+        ("template", int),
         ("flux", float),
         ("peak_sigma", float),
         ("band_flags", int),
-        ("scale_flags", int),
+        ("template_flags", int),
         ("plane_flags", np.int64),
         ("n_candidates", int),
         ("n_linked", int),
@@ -429,11 +429,11 @@ DETECTION_DTYPE = np.dtype(
     [
         ("y", int),
         ("x", int),
-        ("scale", int),
+        ("template", int),
         ("flux", float),
         ("peak_sigma", float),
         ("band_flags", int),
-        ("scale_flags", int),
+        ("template_flags", int),
         ("n_candidates", int),
         ("n_positions", int),
         ("n_ambiguous", int),
@@ -519,28 +519,22 @@ class PeakDetectionResult:
         Structured array of unique candidate positions with dtype
         `POSITION_DTYPE`, the intermediate between candidates and peaks. Row
         ids link back to ``candidates`` via ``candidates["position"]``.
-        ``plane_flags`` is a bitmask of the planes (band, scale) the position
-        was a distinct peak in. ``peak`` and ``component`` index ``peaks``
-        and ``components``; ``n_linked``, ``ambiguous`` and the
+        ``plane_flags`` is a bitmask of the planes (band, template) the
+        position was a distinct peak in. ``peak`` and ``component`` index
+        ``peaks`` and ``components``; ``n_linked``, ``ambiguous`` and the
         ``max_linked_*`` fields describe the links to other peaks (see
         ``_link_fractions``).
     candidates :
         Structured array of peak candidates with dtype `CANDIDATE_DTYPE`.
         The same source is expected to appear multiple times, once per band
-        and scale it is significant in. ``saddle`` is the level at which the
-        candidate's basin joined a brighter candidate's basin in its plane
+        and template it is significant in. ``saddle`` is the level at which
+        the candidate's basin joined a brighter candidate's basin in its plane
         (NaN for the brightest candidate in a footprint).
     significance_map :
-        The per-scale detection map from ``_build_significance_map``, with
-        shape ``(n_scales, n_bands + 1, Ny, Nx)``. Every plane is in units of
-        Gaussian sigma; the final plane is the clipped chi coadd mapped to
+        The per-template detection map from ``_build_significance_map``, with
+        shape ``(n_templates, n_bands + 1, Ny, Nx)``. Every plane is in units
+        of Gaussian sigma; the final plane is the clipped chi coadd mapped to
         sigma.
-    starlets :
-        The multiband starlet coefficients, with shape
-        ``(scales + 1, n_bands, Ny, Nx)``.
-    sigma :
-        The coefficient noise std, shaped to broadcast against ``starlets``.
-        See ``_build_detection_starlets`` for the two shapes it takes.
     pairs :
         Structured array of position pairs with dtype `PAIR_DTYPE`. ``i`` and
         ``j`` index ``positions``.
@@ -549,9 +543,10 @@ class PeakDetectionResult:
         with dtype `COMPONENT_DTYPE` (see ``_clique_cover``).
     metadata :
         The settings the peaks were grouped with: the per-band
-        ``psf_fwhm``, the ``link_radius`` at each of ``link_radius_scales``,
-        ``min_separation``, ``radius_rule`` and ``search_cap``, and the
-        ``structure_thresh`` the structures were found with.
+        ``psf_fwhm``, the ``link_radius`` of each template, the
+        ``kernel_fwhm`` of each template and band, ``min_separation``,
+        ``radius_rule`` and ``search_cap``, and the ``structure_thresh`` the
+        structures were found with.
     """
 
     peaks: np.ndarray
@@ -559,8 +554,6 @@ class PeakDetectionResult:
     positions: np.ndarray
     candidates: np.ndarray
     significance_map: np.ndarray
-    starlets: np.ndarray
-    sigma: np.ndarray
     pairs: np.ndarray
     components: np.ndarray
     metadata: dict
@@ -601,6 +594,65 @@ def _starlet_scale_factors(scales: int, generation: int = 2) -> np.ndarray:
     return np.sum(coeffs**2, axis=(1, 2))
 
 
+def _squared_difference_terms(narrow: np.ndarray, wide: np.ndarray) -> list[tuple[float, np.ndarray]]:
+    """Separable terms of the square of a difference of two separable kernels.
+
+    These are the `terms` input to `_convolve_separable_terms`, accounting
+    for the cross correletion between the narrow and wide kernels in a
+    compensated filter.
+
+    Parameters
+    ----------
+    narrow, wide :
+        Odd-length, centred 1D kernels, with ``wide`` at least as long as
+        ``narrow``. The 2D kernel is
+        ``K = outer(narrow, narrow) - outer(wide, wide)``.
+
+    Returns
+    -------
+    terms :
+        The three ``(weight, u)`` pairs, with ``u`` an odd-length, centred 1D
+        kernel, such that ``K**2 = sum(weight * outer(u, u))``.
+
+    Notes
+    -----
+    Uncorrelated noise of variance ``v`` filtered by ``K`` has variance
+    ``K**2 conv v``. The two smoothed images that are subtracted share their
+    noise, so this is not the sum of their separately propagated variances:
+    the cross term ``-2 * outer(narrow * wide, narrow * wide)`` is needed.
+    """
+
+    def trim(kernel):
+        nonzero = np.flatnonzero(kernel)
+        half = max(kernel.size // 2 - nonzero[0], nonzero[-1] - kernel.size // 2)
+        return kernel[kernel.size // 2 - half : kernel.size // 2 + half + 1]
+
+    narrow = np.pad(narrow, (wide.size - narrow.size) // 2)
+    return [(1.0, trim(narrow**2)), (-2.0, trim(narrow * wide)), (1.0, trim(wide**2))]
+
+
+def _convolve_separable_terms(image: np.ndarray, terms: list[tuple[float, np.ndarray]]) -> np.ndarray:
+    """Convolve an image with a kernel given as a sum of separable terms.
+
+    Parameters
+    ----------
+    image :
+        The 2D image to convolve. Pixels beyond the edge are zero.
+    terms :
+        The ``(weight, u)`` pairs of the kernel ``sum(weight * outer(u, u))``.
+
+    Returns
+    -------
+    result :
+        The convolved image, in double precision.
+    """
+    result = np.zeros(image.shape)
+    for weight, kernel in terms:
+        rows = convolve1d(image, kernel, axis=1, mode="constant")
+        result += weight * convolve1d(rows, kernel, axis=0, mode="constant")
+    return result
+
+
 def _squared_starlet_kernel_terms(scales: int, generation: int = 2) -> list[list[tuple[float, np.ndarray]]]:
     """Separable terms of the squared effective kernel at each starlet scale.
 
@@ -636,22 +688,12 @@ def _squared_starlet_kernel_terms(scales: int, generation: int = 2) -> list[list
         kernel[:: 2**j] = h1d
         return kernel
 
-    def centre_pad(kernel, size):
-        pad = (size - kernel.size) // 2
-        return np.pad(kernel, pad)
-
-    def trim(kernel):
-        nonzero = np.flatnonzero(kernel)
-        half = max(kernel.size // 2 - nonzero[0], nonzero[-1] - kernel.size // 2)
-        return kernel[kernel.size // 2 - half : kernel.size // 2 + half + 1]
-
     terms = []
     g = np.ones(1)
     for j in range(scales):
         g_next = np.convolve(g, dilated(j))
         a = np.convolve(g_next, dilated(j)) if generation == 2 else g_next
-        g_full = centre_pad(g, a.size)
-        terms.append([(1.0, trim(g_full**2)), (-2.0, trim(g_full * a)), (1.0, trim(a**2))])
+        terms.append(_squared_difference_terms(g, a))
         g = g_next
     terms.append([(1.0, g**2)])
     return terms
@@ -682,14 +724,38 @@ def _convolve_squared_starlet_kernels(variance: np.ndarray, scales: int, generat
     variance = np.nan_to_num(np.asarray(variance, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
     result = np.zeros((scales + 1,) + variance.shape)
     for j, scale_terms in enumerate(_squared_starlet_kernel_terms(scales, generation)):
-        for weight, kernel in scale_terms:
-            rows = convolve1d(variance, kernel, axis=1, mode="constant")
-            result[j] += weight * convolve1d(rows, kernel, axis=0, mode="constant")
+        result[j] = _convolve_separable_terms(variance, scale_terms)
     # The terms cancel to within rounding where the variance is near zero.
     return np.maximum(result, 0)
 
 
-def _build_detection_starlets(
+def _check_detection_inputs(images: np.ndarray, variance: np.ndarray, variance_mode: str) -> None:
+    """Validate the inputs shared by the detection image builders.
+
+    Parameters
+    ----------
+    images :
+        The multiband image.
+    variance :
+        The per-pixel variance.
+    variance_mode :
+        How ``variance`` is reduced to a noise.
+
+    Raises
+    ------
+    ValueError
+        Raised if ``images`` and ``variance`` differ in shape, if ``images`` is
+        not 3D, or if ``variance_mode`` is not ``"median"`` or ``"pixel"``.
+    """
+    if images.shape != variance.shape:
+        raise ValueError("images and variance must have the same shape")
+    if images.ndim != 3:
+        raise ValueError("images and variance must be 3D (bands, Ny, Nx)")
+    if variance_mode not in ("median", "pixel"):
+        raise ValueError(f"variance_mode must be 'median' or 'pixel', not {variance_mode!r}")
+
+
+def build_detection_starlets(
     images: np.ndarray,
     variance: np.ndarray,
     scales: int = 3,
@@ -742,12 +808,7 @@ def _build_detection_starlets(
     at scale ``j``, at the memory cost of a ``sigma`` as large as
     ``starlets``.
     """
-    if images.shape != variance.shape:
-        raise ValueError("images and variance must have the same shape")
-    if images.ndim != 3:
-        raise ValueError("images and variance must be 3D (bands, Ny, Nx)")
-    if variance_mode not in ("median", "pixel"):
-        raise ValueError(f"variance_mode must be 'median' or 'pixel', not {variance_mode!r}")
+    _check_detection_inputs(images, variance, variance_mode)
 
     starlets = multiband_starlet_transform(images, scales=scales, generation=generation)
     # The transform caps the scale count at the image size, so read the
@@ -766,6 +827,108 @@ def _build_detection_starlets(
     # information
     sigma[sigma == 0] = np.inf
     return starlets, sigma
+
+
+def build_compensated_gaussians(
+    images: np.ndarray,
+    variance: np.ndarray,
+    psf_sigma: float | Sequence[float],
+    truncate: float = 3.5,
+    variance_mode: str = "median",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Filter a multiband image with a compensated Gaussian and get its noise.
+
+    Parameters
+    ----------
+    images :
+        The multiband image with shape ``(n_bands, Ny, Nx)``.
+    variance :
+        The per-pixel variance, with the same shape as ``images``.
+    psf_sigma :
+        The Gaussian sigma of the PSF in pixels, either one value for every
+        band or one per band.
+    truncate :
+        The half width of the sampled Gaussian kernel, in units of its sigma.
+    variance_mode :
+        How ``variance`` is reduced to a noise. ``"median"`` takes one value
+        per band, ``"pixel"`` propagates the variance plane through the filter
+        pixel by pixel.
+
+    Returns
+    -------
+    filtered :
+        The filtered image with shape ``(1, n_bands, Ny, Nx)``. The leading
+        axis is the single template that `detect_peaks` expects.
+    sigma :
+        The noise std of ``filtered``, shaped to broadcast against it:
+        ``(1, n_bands, 1, 1)`` for ``variance_mode="median"`` and
+        ``(1, n_bands, Ny, Nx)`` for ``variance_mode="pixel"``.
+
+    Raises
+    ------
+    ValueError
+        Raised if ``images`` and ``variance`` differ in shape, if ``images`` is
+        not 3D, if ``variance_mode`` is not one of the two allowed values, or
+        if ``psf_sigma`` is a sequence without one value per band.
+
+    Notes
+    -----
+    Each band is smoothed with a Gaussian ``G`` of its PSF width, and the
+    result smoothed with ``G`` again is subtracted from it. The filter
+    ``G - G conv G`` sums to zero, so like a starlet scale it is insensitive
+    to a flat background, but its width is matched to the PSF rather than to
+    a power of two. Pixels beyond the image edge are zero, as in the starlet
+    transform.
+
+    The noise is that of uncorrelated pixels; see
+    ``_squared_difference_terms``. With ``variance_mode="median"`` it is
+    ``sqrt(sum(K**2) * nanmedian(var_b))`` with ``K`` the filter, which treats
+    the noise as stationary within a band.
+    """
+    _check_detection_inputs(images, variance, variance_mode)
+    band_sigma = np.asarray(psf_sigma, dtype=float)
+    if band_sigma.ndim == 0:
+        band_sigma = np.full(len(images), float(band_sigma))
+    elif band_sigma.shape != (len(images),):
+        raise ValueError(f"psf_sigma must be a scalar or have one value per band, got {band_sigma.shape}")
+
+    def smooth(image, kernel):
+        rows = convolve1d(image, kernel, axis=1, mode="constant")
+        return convolve1d(rows, kernel, axis=0, mode="constant")
+
+    filtered = np.empty((1,) + images.shape, dtype=images.dtype)
+    sigma_shape = images.shape if variance_mode == "pixel" else (len(images), 1, 1)
+    sigma = np.empty((1,) + sigma_shape, dtype=images.dtype)
+    for b, (image, band_variance) in enumerate(zip(images, variance)):
+        # Build the 1D Gaussian.
+        half = max(int(truncate * band_sigma[b] + 0.5), 1)
+        narrow = np.exp(-0.5 * (np.arange(-half, half + 1) / band_sigma[b]) ** 2)
+        narrow /= narrow.sum()
+        # Filter the image.
+        once = smooth(image, narrow)
+        filtered[0, b] = once - smooth(once, narrow)
+
+        # Calculate the terms needed to describe K^2 as separate pieces.
+        # K^2 is a dense matrix but it is separable into three parts:
+        # - narrow (inner) squared
+        # - wide (outer) squared
+        # - narrow*wide
+        terms = _squared_difference_terms(narrow, np.convolve(narrow, narrow))
+        if variance_mode == "median":
+            factor = sum(weight * kernel.sum() ** 2 for weight, kernel in terms)
+            sigma[0, b] = np.sqrt(factor * np.nanmedian(band_variance))
+        else:
+            clean = np.nan_to_num(
+                np.asarray(band_variance, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0
+            )
+            # The terms cancel to within rounding where the variance is near
+            # zero.
+            sigma[0, b] = np.sqrt(np.maximum(_convolve_separable_terms(clean, terms), 0))
+    if variance_mode == "pixel":
+        # No variance anywhere under the kernel means the pixel carries no
+        # information
+        sigma[sigma == 0] = np.inf
+    return filtered, sigma
 
 
 def _log_gammaincc(a: float, z: np.ndarray) -> np.ndarray:
@@ -965,45 +1128,35 @@ def build_chi2_significance(
 
 
 def _build_significance_map(
-    starlets: np.ndarray,
+    detection_image: np.ndarray,
     sigma: np.ndarray,
-    first_scale: int = 1,
 ) -> np.ndarray:
-    """Build a per-scale detection map from multiband starlet coefficients.
+    """Build a per-template detection map from a filtered multiband image.
 
     Parameters
     ----------
-    starlets :
-        The multiband starlet coefficients with shape
-        ``(scales + 1, n_bands, Ny, Nx)``.
+    detection_image :
+        The filtered detection planes to search, with shape
+        ``(n_templates, n_bands, Ny, Nx)``.
     sigma :
-        The coefficient noise std from ``_build_detection_starlets``, shaped
-        to broadcast against ``starlets``.
-    first_scale :
-        The first starlet scale to keep. Scales below this (the highest
-        frequencies) and the final residual scale are dropped.
+        The noise std of ``detection_image``, shaped to broadcast against it.
 
     Returns
     -------
     significance_map :
-        The detection map with shape ``(n_scales, n_bands + 1, Ny, Nx)``,
-        where ``n_scales = scales - first_scale``. The first ``n_bands``
-        planes are the standardized single-band coefficients, in units of
-        Gaussian sigma. The last plane is the clipped chi coadd
+        The detection map with shape ``(n_templates, n_bands + 1, Ny, Nx)``.
+        The first ``n_bands`` planes are the standardized single-band planes,
+        in units of Gaussian sigma. The last plane is the clipped chi coadd
         ``sqrt(sum_b max(w_b, 0)**2)`` mapped to Gaussian sigma with
         ``_chi_to_sigma``, so every plane is on the same footing and a
         single threshold or contrast applies to all of them.
     """
-    _, n_bands, height, width = starlets.shape
-    scale_slice = slice(first_scale, -1)
-    coeffs = starlets[scale_slice]
-    scale_sigma = sigma[scale_slice]
-    n_scales = coeffs.shape[0]
+    n_templates, n_bands, height, width = detection_image.shape
 
-    significance_map = np.zeros((n_scales, n_bands + 1, height, width), dtype=np.float32)
-    standardized = coeffs / scale_sigma
+    significance_map = np.zeros((n_templates, n_bands + 1, height, width), dtype=np.float32)
+    standardized = detection_image / sigma
     significance_map[:, :n_bands] = standardized
-    for i in range(n_scales):
+    for i in range(n_templates):
         significance_map[i, n_bands] = build_chi2_significance(standardized[i])
     return significance_map
 
@@ -1045,10 +1198,9 @@ def _find_peak_candidates(
     peak_thresh: float = 3,
     footprint_thresh: float = 2,
     kappa: float = 3,
-    first_scale: int = 1,
     origin: tuple[int, int] = (0, 0),
     bad_pixel_mask: np.ndarray | None = None,
-    dilation_radius: float = 0,
+    dilation_radius: float | Sequence[float] = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Find peak candidates in each plane of a significance map.
 
@@ -1073,9 +1225,6 @@ def _find_peak_candidates(
         in its footprint, otherwise it is a bump on that peak's flank and is
         culled. This is what makes two candidates in the same plane distinct
         sources (see ``_build_pairs``).
-    first_scale :
-        The first starlet scale in ``significance_map``, used to label the
-        ``scale`` field of each candidate.
     origin :
         The ``(y, x)`` location of the lower corner of the image.
     bad_pixel_mask :
@@ -1084,17 +1233,18 @@ def _find_peak_candidates(
         the chi coadd plane (``band == n_bands``) uses the union across bands.
         `None` disables the suppression.
     dilation_radius :
-        The base radius in pixels by which ``bad_pixel_mask`` is grown before
-        it suppresses peaks, to catch the starlet ringing just outside a bad
-        region. The starlet kernel doubles in width with each scale, so the
-        radius applied at a plane is ``dilation_radius * 2 ** (scale -
-        first_scale)``.
+        The radius in pixels by which ``bad_pixel_mask`` is grown before it
+        suppresses peaks, to catch the filter ringing just outside a bad
+        region. Either one value for every template or one per template,
+        since a wider template rings further.
 
     Returns
     -------
     candidates :
         Structured array of candidates with dtype `CANDIDATE_DTYPE`. The
-        ``flux`` field is the peak significance in sigma for every plane.
+        ``template`` field is the index of the plane along the first axis of
+        ``significance_map`` and the ``flux`` field is the peak significance
+        in sigma.
     footprint_mask :
         Boolean image with the spatial shape of ``significance_map`` that is
         `True` in every pixel of any plane's footprint that has a peak.
@@ -1103,21 +1253,19 @@ def _find_peak_candidates(
     height, width = significance_map.shape[-2:]
     n_bands = significance_map.shape[1] - 1
     footprint_mask = np.zeros((height, width), dtype=bool)
-    # Dilated bad mask per (band, scale), filled lazily.
-    # The ring widens with scale, so each scale grows the mask by its own
-    # radius. The chi coadd plane is the union of all bands.
-    dilated_masks: dict[tuple[int, int], np.ndarray] = {}
+    radii = np.broadcast_to(np.asarray(dilation_radius, dtype=float), (len(significance_map),))
+    # Dilated bad mask per (band, radius), filled lazily. The chi coadd plane
+    # is the union of all bands.
+    dilated_masks: dict[tuple[int, float], np.ndarray] = {}
     candidates = []
-    for scale_index, scale_planes in enumerate(significance_map):
-        scale = scale_index + first_scale
-        radius = dilation_radius * 2 ** (scale - first_scale)
-        for band, plane in enumerate(scale_planes):
+    for template, (template_planes, radius) in enumerate(zip(significance_map, radii)):
+        for band, plane in enumerate(template_planes):
             bad = None
             if bad_pixel_mask is not None:
-                if (band, scale) not in dilated_masks:
+                if (band, radius) not in dilated_masks:
                     raw = bad_pixel_mask.any(axis=0) if band == n_bands else bad_pixel_mask[band]
-                    dilated_masks[(band, scale)] = _dilate_bad_mask(raw, radius)
-                bad = dilated_masks[(band, scale)]
+                    dilated_masks[(band, radius)] = _dilate_bad_mask(raw, radius)
+                bad = dilated_masks[(band, radius)]
             footprints = get_footprints(
                 plane,
                 min_separation,
@@ -1137,12 +1285,12 @@ def _find_peak_candidates(
                     if bad is not None and bad[peak.y - y0, peak.x - x0]:
                         continue
                     # position is -1 until _collapse_positions fills it.
-                    candidates.append((peak.y, peak.x, band, scale, peak.flux, peak.saddle, -1))
+                    candidates.append((peak.y, peak.x, band, template, peak.flux, peak.saddle, -1))
     return np.array(candidates, dtype=CANDIDATE_DTYPE), footprint_mask
 
 
-def _plane_flags(candidates: np.ndarray, n_bands: int, first_scale: int) -> np.ndarray:
-    """One bit per plane ``(band, scale)`` for each candidate.
+def _plane_flags(candidates: np.ndarray, n_bands: int) -> np.ndarray:
+    """One bit per plane ``(band, template)`` for each candidate.
 
     Parameters
     ----------
@@ -1151,28 +1299,26 @@ def _plane_flags(candidates: np.ndarray, n_bands: int, first_scale: int) -> np.n
     n_bands :
         The number of single-band planes (the chi plane is ``band ==
         n_bands``).
-    first_scale :
-        The first starlet scale in the significance map.
 
     Returns
     -------
     flags :
         ``1 << plane`` for each candidate, where
-        ``plane = (scale - first_scale) * (n_bands + 1) + band``.
+        ``plane = template * (n_bands + 1) + band``.
 
     Raises
     ------
     ValueError
         Raised if there are more than 63 planes.
     """
-    n_planes = int(candidates["scale"].max() - first_scale + 1) * (n_bands + 1) if len(candidates) else 0
+    n_planes = int(candidates["template"].max() + 1) * (n_bands + 1) if len(candidates) else 0
     if n_planes > 63:
         raise ValueError(f"plane_flags supports at most 63 planes, got {n_planes}")
-    plane = (candidates["scale"] - first_scale) * (n_bands + 1) + candidates["band"]
+    plane = candidates["template"] * (n_bands + 1) + candidates["band"]
     return np.left_shift(np.int64(1), plane.astype(np.int64))
 
 
-def _collapse_positions(candidates: np.ndarray, n_bands: int, first_scale: int) -> np.ndarray:
+def _collapse_positions(candidates: np.ndarray, n_bands: int) -> np.ndarray:
     """Collapse candidates to unique positions, filling their ``position``.
 
     Parameters
@@ -1182,8 +1328,6 @@ def _collapse_positions(candidates: np.ndarray, n_bands: int, first_scale: int) 
         ``position`` field is filled in place.
     n_bands :
         The number of single-band planes.
-    first_scale :
-        The first starlet scale in the significance map.
 
     Returns
     -------
@@ -1211,24 +1355,26 @@ def _collapse_positions(candidates: np.ndarray, n_bands: int, first_scale: int) 
 
     band_flags = np.zeros(n, dtype=np.int64)
     np.bitwise_or.at(band_flags, inverse, np.left_shift(np.int64(1), candidates["band"].astype(np.int64)))
-    scale_flags = np.zeros(n, dtype=np.int64)
-    np.bitwise_or.at(scale_flags, inverse, np.left_shift(np.int64(1), candidates["scale"].astype(np.int64)))
+    template_flags = np.zeros(n, dtype=np.int64)
+    np.bitwise_or.at(
+        template_flags, inverse, np.left_shift(np.int64(1), candidates["template"].astype(np.int64))
+    )
     plane_flags = np.zeros(n, dtype=np.int64)
-    np.bitwise_or.at(plane_flags, inverse, _plane_flags(candidates, n_bands, first_scale))
+    np.bitwise_or.at(plane_flags, inverse, _plane_flags(candidates, n_bands))
     positions["band_flags"] = band_flags
-    positions["scale_flags"] = scale_flags
+    positions["template_flags"] = template_flags
     positions["plane_flags"] = plane_flags
 
-    scale = np.full(n, np.iinfo(int).max, dtype=int)
-    np.minimum.at(scale, inverse, candidates["scale"])
-    positions["scale"] = scale
+    template = np.full(n, np.iinfo(int).max, dtype=int)
+    np.minimum.at(template, inverse, candidates["template"])
+    positions["template"] = template
     peak_sigma = np.full(n, -np.inf)
     np.maximum.at(peak_sigma, inverse, candidates["flux"])
     positions["peak_sigma"] = peak_sigma
 
-    # flux is the brightest candidate at the finest scale of each position:
-    # sort by (position, scale, -flux) and take the first row per position.
-    order = np.lexsort((-candidates["flux"], candidates["scale"], inverse))
+    # flux is the brightest candidate at the first template of each position:
+    # sort by (position, template, -flux) and take the first row per position.
+    order = np.lexsort((-candidates["flux"], candidates["template"], inverse))
     sorted_inverse = inverse[order]
     first = np.ones(len(order), dtype=bool)
     first[1:] = sorted_inverse[1:] != sorted_inverse[:-1]
@@ -1236,7 +1382,7 @@ def _collapse_positions(candidates: np.ndarray, n_bands: int, first_scale: int) 
     return positions
 
 
-def _link_radius(scale: int | np.ndarray, psf_fwhm: float) -> float | np.ndarray:
+def starlet_link_radius(scale: int | np.ndarray, psf_fwhm: float) -> float | np.ndarray:
     """Linking radius for a position at a given starlet scale.
 
     Parameters
@@ -1254,7 +1400,7 @@ def _link_radius(scale: int | np.ndarray, psf_fwhm: float) -> float | np.ndarray
     return np.maximum(psf_fwhm, 2.0 ** np.asarray(scale, dtype=float))
 
 
-def _starlet_kernel_fwhm(psf_fwhm: float | np.ndarray, scale: int | np.ndarray) -> float | np.ndarray:
+def starlet_kernel_fwhm(psf_fwhm: float | np.ndarray, scale: int | np.ndarray) -> float | np.ndarray:
     """Effective FWHM of a point source at a starlet scale.
 
     Parameters
@@ -1282,15 +1428,15 @@ def _starlet_kernel_fwhm(psf_fwhm: float | np.ndarray, scale: int | np.ndarray) 
     return np.sqrt(np.asarray(psf_fwhm, dtype=float) ** 2 + SIGMA_TO_FWHM**2 * kernel_variance)
 
 
-def _build_pairs(positions: np.ndarray, psf_fwhm: float, radius_rule: str) -> np.ndarray:
+def _build_pairs(positions: np.ndarray, link_radius: np.ndarray, radius_rule: str) -> np.ndarray:
     """Find every pair of positions within the largest link radius.
 
     Parameters
     ----------
     positions :
         The unique positions with dtype `POSITION_DTYPE`.
-    psf_fwhm :
-        The PSF FWHM in pixels, passed to ``_link_radius``.
+    link_radius :
+        The linking radius in pixels of a position in each template.
     radius_rule :
         Which link radius of a pair bounds its separation, a key of
         `RADIUS_RULES`.
@@ -1304,14 +1450,14 @@ def _build_pairs(positions: np.ndarray, psf_fwhm: float, radius_rule: str) -> np
     Notes
     -----
     Two positions are linked if they are within the link radius and share no
-    plane (starlet scale and band). Positions that were both peaks in one
+    plane (template and band). Positions that were both peaks in one
     plane were separated by that plane's contrast-limited watershed,
     so they are distinct sources however close they are.
     """
     if len(positions) < 2:
         return np.zeros(0, dtype=PAIR_DTYPE)
     yx = np.column_stack([positions["y"], positions["x"]]).astype(float)
-    radii = cast(np.ndarray, _link_radius(positions["scale"], psf_fwhm))
+    radii = np.asarray(link_radius, dtype=float)[positions["template"]]
     ij = cKDTree(yx).query_pairs(float(radii.max()), output_type="ndarray")
     ij = ij[np.lexsort((ij[:, 1], ij[:, 0]))]
     i, j = ij[:, 0], ij[:, 1]
@@ -1906,9 +2052,9 @@ def _locate_peaks(
     -----
     The chosen position is the one closest to the median ``x`` and ``y`` of
     the peak's candidates, so a position counts once per candidate. Ties go to
-    the finest scale, then the smallest PSF FWHM among the bands of the
-    position's finest-scale candidates (the chi^2 plane ranks last), then the
-    lowest position index.
+    the first template, then the smallest PSF FWHM among the bands of the
+    position's candidates in that template (the chi^2 plane ranks last), then
+    the lowest position index.
     """
     position_of = candidates["position"]
     # Work at the candidate level so a position detected in several planes
@@ -1918,13 +2064,13 @@ def _locate_peaks(
     median_y = _clique_median(candidates["y"][in_use], candidate_peak, n_peaks)
     median_x = _clique_median(candidates["x"][in_use], candidate_peak, n_peaks)
 
-    # A position's scale is the finest of its candidates, so this selects the
-    # candidates at that scale.
-    finest = candidates["scale"] == positions["scale"][position_of]
+    # A position's template is the first of its candidates, so this selects
+    # the candidates in that template.
+    finest = candidates["template"] == positions["template"][position_of]
     # Map a candidate's band to its PSF FWHM. The chi^2 plane is band index
     # n_bands and maps to inf, so it ranks after every single band.
     band_rank = np.append(psf_fwhm, np.inf)
-    # The smallest PSF FWHM among the finest-scale candidates of each
+    # The smallest PSF FWHM among the first-template candidates of each
     # position.
     finest_fwhm = np.full(len(positions), np.inf)
     np.minimum.at(finest_fwhm, position_of[finest], band_rank[candidates["band"][finest]])
@@ -1935,7 +2081,7 @@ def _locate_peaks(
     distance2 = (positions["y"][index] - median_y[peak]) ** 2 + (positions["x"][index] - median_x[peak]) ** 2
     # lexsort uses its last key first: group by peak, then the tie breakers
     # in the order listed in the Notes.
-    order = np.lexsort((index, finest_fwhm[index], positions["scale"][index], distance2, peak))
+    order = np.lexsort((index, finest_fwhm[index], positions["template"][index], distance2, peak))
     # The first row of each peak's run is its chosen position. Every peak
     # has at least one row because _unambiguous_members never leaves a peak
     # without a usable position.
@@ -1953,6 +2099,7 @@ def _fill_position_errors(
     candidates: np.ndarray,
     use: np.ndarray,
     psf_fwhm: np.ndarray,
+    kernel_fwhm: np.ndarray,
 ) -> None:
     """Fill the position error fields of each peak.
 
@@ -1969,12 +2116,15 @@ def _fill_position_errors(
         The positions that describe each peak, from ``_unambiguous_members``.
     psf_fwhm :
         The PSF FWHM of each single band, in pixels.
+    kernel_fwhm :
+        The FWHM in pixels of a point source in each plane, with shape
+        ``(n_templates, n_bands)``.
 
     Notes
     -----
     Every term is computed over the candidates of the ``use`` positions. The
-    statistical error of a candidate is its effective width from
-    ``_starlet_kernel_fwhm`` over ``2.355 * significance``. Scales within a
+    statistical error of a candidate is its ``kernel_fwhm`` over
+    ``2.355 * significance``. Templates within a
     band are not independent, so each band contributes its best candidate and
     the bands are combined by inverse variance. The chi^2 plane is a
     combination of the bands and is used only for a peak with no single-band
@@ -1987,13 +2137,14 @@ def _fill_position_errors(
     keep = use[position_of]
     peak = positions["peak"][position_of[keep]]
     band = candidates["band"][keep]
-    scale = candidates["scale"][keep]
+    template = candidates["template"][keep]
     y = candidates["y"][keep].astype(float)
     x = candidates["x"][keep].astype(float)
     # The chi^2 plane takes the widest band's PSF.
     plane_fwhm = np.append(psf_fwhm, psf_fwhm.max())
+    plane_width = np.concatenate([kernel_fwhm, kernel_fwhm.max(axis=1, keepdims=True)], axis=1)
 
-    width = _starlet_kernel_fwhm(plane_fwhm[band], scale)
+    width = plane_width[template, band]
     sigma = width / (SIGMA_TO_FWHM * candidates["flux"][keep])
     best = np.full((n_peaks, n_bands + 1), np.inf)
     np.minimum.at(best, (peak, band), sigma)
@@ -2034,6 +2185,7 @@ def _build_detections(
     candidates: np.ndarray,
     components: np.ndarray,
     psf_fwhm: np.ndarray,
+    kernel_fwhm: np.ndarray,
 ) -> np.ndarray:
     """Reduce grouped positions to one detection record per peak.
 
@@ -2047,13 +2199,15 @@ def _build_detections(
         The components from ``_clique_cover``.
     psf_fwhm :
         The PSF FWHM of each single band, in pixels.
+    kernel_fwhm :
+        Passed to ``_fill_position_errors``.
 
     Returns
     -------
     peaks :
         The detections with dtype `DETECTION_DTYPE`. The location and
         ``flux`` come from the position chosen by ``_locate_peaks``;
-        ``scale``, ``peak_sigma`` and the flags are reductions over the
+        ``template``, ``peak_sigma`` and the flags are reductions over the
         unambiguous positions (all positions for a peak with none), while the
         counts include every position.
     """
@@ -2072,25 +2226,25 @@ def _build_detections(
     peaks["y"] = positions["y"][location]
     peaks["x"] = positions["x"][location]
     peaks["flux"] = positions["flux"][location]
-    scale = np.full(n_peaks, np.iinfo(int).max, dtype=int)
-    np.minimum.at(scale, member_peak, members["scale"])
-    peaks["scale"] = scale
+    template = np.full(n_peaks, np.iinfo(int).max, dtype=int)
+    np.minimum.at(template, member_peak, members["template"])
+    peaks["template"] = template
     peak_sigma = np.full(n_peaks, -np.inf)
     np.maximum.at(peak_sigma, member_peak, members["peak_sigma"])
     peaks["peak_sigma"] = peak_sigma
     band_flags = np.zeros(n_peaks, dtype=np.int64)
     np.bitwise_or.at(band_flags, member_peak, members["band_flags"].astype(np.int64))
     peaks["band_flags"] = band_flags
-    scale_flags = np.zeros(n_peaks, dtype=np.int64)
-    np.bitwise_or.at(scale_flags, member_peak, members["scale_flags"].astype(np.int64))
-    peaks["scale_flags"] = scale_flags
+    template_flags = np.zeros(n_peaks, dtype=np.int64)
+    np.bitwise_or.at(template_flags, member_peak, members["template_flags"].astype(np.int64))
+    peaks["template_flags"] = template_flags
 
     peaks["n_candidates"] = np.bincount(peak_of, weights=positions["n_candidates"], minlength=n_peaks)
     peaks["n_positions"] = np.bincount(peak_of, minlength=n_peaks)
     peaks["n_ambiguous"] = np.bincount(peak_of, weights=positions["ambiguous"], minlength=n_peaks)
     peaks["location_fallback"] = fallback
     peaks["search_capped"] = components["cap_hit"][positions["component"][location]]
-    _fill_position_errors(peaks, positions, candidates, use, psf_fwhm)
+    _fill_position_errors(peaks, positions, candidates, use, psf_fwhm, kernel_fwhm)
     return peaks
 
 
@@ -2176,8 +2330,9 @@ def _build_footprints(
 def _group_peaks(
     candidates: np.ndarray,
     n_bands: int,
-    first_scale: int,
     psf_fwhm: np.ndarray,
+    link_radius: np.ndarray,
+    kernel_fwhm: np.ndarray,
     radius_rule: str = "min",
     search_cap: int = 100_000,
     count_covers: bool = False,
@@ -2191,11 +2346,12 @@ def _group_peaks(
         ``position`` field is filled in place.
     n_bands :
         The number of single-band planes.
-    first_scale :
-        The first starlet scale in the significance map.
     psf_fwhm :
-        The PSF FWHM of each single band, in pixels. The largest sets the link
-        radius.
+        The PSF FWHM of each single band, in pixels.
+    link_radius :
+        Passed to ``_build_pairs``.
+    kernel_fwhm :
+        Passed to ``_fill_position_errors``.
     radius_rule :
         Passed to ``_build_pairs``.
     search_cap :
@@ -2222,8 +2378,8 @@ def _group_peaks(
             np.empty(0, dtype=PAIR_DTYPE),
             np.empty(0, dtype=COMPONENT_DTYPE),
         )
-    positions = _collapse_positions(candidates, n_bands, first_scale)
-    pairs = _build_pairs(positions, float(np.max(psf_fwhm)), radius_rule)
+    positions = _collapse_positions(candidates, n_bands)
+    pairs = _build_pairs(positions, link_radius, radius_rule)
     linked = pairs[pairs["linked"]]
     edges = np.column_stack([linked["i"], linked["j"]])
     peak, component, components = _clique_cover(positions["plane_flags"], edges, search_cap, count_covers)
@@ -2234,7 +2390,7 @@ def _group_peaks(
     positions["ambiguous"] = ambiguous
     positions["max_linked_fraction"] = max_fraction
     positions["max_linked_peak"] = max_peak
-    peaks = _build_detections(positions, candidates, components, psf_fwhm)
+    peaks = _build_detections(positions, candidates, components, psf_fwhm, kernel_fwhm)
     return positions, peaks, pairs, components
 
 
@@ -2244,7 +2400,7 @@ def find_structures(
     origin: tuple[int, int] = (0, 0),
     structure_thresh: float = 1.0,
 ) -> None:
-    """Label peaks by the connected region of the finest scale they share.
+    """Label peaks by the connected region of the first template they share.
 
     Parameters
     ----------
@@ -2253,7 +2409,7 @@ def find_structures(
         ``significance``. The ``structure_peaks`` and ``structure_id``
         fields are filled in place.
     significance :
-        The chi coadd plane of the finest starlet scale searched, with shape
+        The chi coadd plane of the narrowest template searched, with shape
         ``(Ny, Nx)`` and in units of Gaussian sigma.
     origin :
         The ``(y, x)`` location of the lower corner of ``significance``.
@@ -2265,7 +2421,7 @@ def find_structures(
     -----
     Spiral arms and star forming regions of a resolved galaxy are detected
     as separate peaks, which the deblender wants but a catalog user may not.
-    In the chi coadd of the finest starlet scale the pieces of a galaxy are
+    In the chi coadd of a narrow template the pieces of a galaxy are
     connected at a low threshold into one region, so the peaks of a region
     are labeled with a common ``structure_id`` (counting from one, in raster
     order of the region's first pixel) and the number of peaks it holds in
@@ -2273,7 +2429,7 @@ def find_structures(
     shredded galaxy, whereas a region of two is usually a pair of blended
     stars, so ``structure_peaks`` is left for the user to cut on.
 
-    A peak found only in one band, or only at a coarser scale, can sit on a
+    A peak found only in one band, or only in a wider template, can sit on a
     pixel below ``structure_thresh`` and belongs to no region: its
     ``structure_peaks`` and ``structure_id`` are both zero.
     """
@@ -2296,11 +2452,8 @@ def find_structures(
 
 
 def detect_peaks(
-    images: np.ndarray,
-    variance: np.ndarray,
-    scales: int = 3,
-    generation: int = 2,
-    first_scale: int = 1,
+    detection_image: np.ndarray,
+    sigma: np.ndarray,
     origin: tuple[int, int] | None = None,
     min_separation: float | None = None,
     min_area: int = 4,
@@ -2308,28 +2461,28 @@ def detect_peaks(
     footprint_thresh: float = 2,
     psf_fwhm: float | Sequence[float] = 3.5,
     kappa: float = 3.0,
-    variance_mode: str = "median",
     bad_pixel_mask: np.ndarray | None = None,
-    dilation_radius: float = 0,
+    dilation_radius: float | Sequence[float] = 0,
+    link_radius: Sequence[float] | None = None,
+    kernel_fwhm: np.ndarray | None = None,
     radius_rule: str = "min",
     search_cap: int = SEARCH_CAP,
     count_covers: bool = False,
     structure_thresh: float = 1.0,
 ) -> PeakDetectionResult:
-    """Detect peaks across bands and starlet scales.
+    """Detect peaks across the bands and templates of a filtered image.
 
     Parameters
     ----------
-    images :
-        The multiband image with shape ``(n_bands, Ny, Nx)``.
-    variance :
-        The per-pixel variance, with the same shape as ``images``.
-    scales :
-        The maximum number of wavelet scales to use.
-    generation :
-        The generation of the starlet transform, either ``1`` or ``2``.
-    first_scale :
-        The first starlet scale to search for peaks.
+    detection_image :
+        The image filtered with each detection template, with shape
+        ``(n_templates, n_bands, Ny, Nx)`` and the narrowest template first.
+        This is a slice of the starlets from `build_detection_starlets`, the
+        output of `build_compensated_gaussians`, or the image filtered with
+        any other zero-sum templates. The templates are identified in the
+        outputs by their index along the first axis.
+    sigma :
+        The noise std of ``detection_image``, shaped to broadcast against it.
     origin :
         The ``(y, x)`` location of the lower corner of the image.
     min_separation :
@@ -2345,27 +2498,32 @@ def detect_peaks(
         The footprint detection threshold, in sigma.
     psf_fwhm :
         The PSF FWHM in pixels, either one value for every band or one per
-        band. The largest is the floor on the linking radius; the per-band
-        values break ties in the peak location and set the position errors.
+        band. The per-band values break ties in the peak location and scale
+        the distance to the nearest neighbor.
     kappa :
         The minimum prominence in sigma of a peak above its saddle to a
         brighter peak in the same plane; smaller bumps are culled.
-    variance_mode :
-        How ``variance`` is reduced to a coefficient noise, either ``"median"``
-        for one value per band or ``"pixel"`` to follow the variance plane; see
-        ``_build_detection_starlets``.
     bad_pixel_mask :
-        Per-band boolean mask with the same shape as ``images``, `True` for
+        Per-band boolean mask with shape ``(n_bands, Ny, Nx)``, `True` for
         pixels that are bad in that band. Candidate peaks that fall within
         ``dilation_radius`` of a bad pixel in a given band are suppressed
         in that band only. This allows eg. saturated sources in one band to
         be detected in other, clean, bands.
         `None` disables the suppression.
     dilation_radius :
-        The base radius in pixels by which ``bad_pixel_mask`` is grown before
-        it suppresses peaks, to catch the starlet ringing just outside a bad
-        region. The radius doubles with each starlet scale, since the kernel
-        does; see ``_find_peak_candidates``.
+        The radius in pixels by which ``bad_pixel_mask`` is grown before it
+        suppresses peaks, to catch the filter ringing just outside a bad
+        region. Either one value for every template or one per template.
+    link_radius :
+        The radius in pixels within which a position in each template links
+        to positions in other planes, one value per template. `None` uses the
+        largest ``psf_fwhm`` for every template. See `starlet_link_radius`
+        for starlets.
+    kernel_fwhm :
+        The FWHM in pixels of a point source in each plane, with shape
+        ``(n_templates, n_bands)``, which sets the position errors. `None`
+        uses ``psf_fwhm`` for every template. See `starlet_kernel_fwhm` for
+        starlets.
     radius_rule :
         Whether two positions link within the smaller (``"min"``) or larger
         (``"max"``) of their link radii; see ``_build_pairs``.
@@ -2379,7 +2537,7 @@ def detect_peaks(
         ``False`` in production.
     structure_thresh :
         The threshold in sigma that connects the chi coadd of the first
-        scale into structures; see ``find_structures``.
+        template into structures; see ``find_structures``.
 
     Returns
     -------
@@ -2390,32 +2548,48 @@ def detect_peaks(
     Raises
     ------
     ValueError
-        Raised if ``bad_pixel_mask`` is given and does not match the shape of
-        ``images``, if ``psf_fwhm`` is a sequence without one value per
-        band, or if ``radius_rule`` is not a key of `RADIUS_RULES`.
+        Raised if ``detection_image`` is not 4D, if ``bad_pixel_mask`` is
+        given and does not match the bands and pixels of ``detection_image``,
+        if ``psf_fwhm`` is a sequence without one value per band, if
+        ``link_radius`` or a sequence ``dilation_radius`` does not have one
+        value per template, if ``kernel_fwhm`` does not have one value per
+        template and band, or if ``radius_rule`` is not a key of
+        `RADIUS_RULES`.
     """
+    if detection_image.ndim != 4:
+        raise ValueError("detection_image must be 4D (templates, bands, Ny, Nx)")
+    n_templates, n_bands = detection_image.shape[:2]
     band_fwhm = np.asarray(psf_fwhm, dtype=float)
     if band_fwhm.ndim == 0:
-        band_fwhm = np.full(len(images), float(band_fwhm))
-    elif band_fwhm.shape != (len(images),):
+        band_fwhm = np.full(n_bands, float(band_fwhm))
+    elif band_fwhm.shape != (n_bands,):
         raise ValueError(f"psf_fwhm must be a scalar or have one value per band, got {band_fwhm.shape}")
     if radius_rule not in RADIUS_RULES:
         raise ValueError(f"radius_rule must be one of {list(RADIUS_RULES)}, got {radius_rule!r}")
-    link_fwhm = float(band_fwhm.max())
+    if link_radius is None:
+        template_radius = np.full(n_templates, band_fwhm.max())
+    else:
+        template_radius = np.asarray(link_radius, dtype=float)
+        if template_radius.shape != (n_templates,):
+            raise ValueError(f"link_radius must have one value per template, got {template_radius.shape}")
+    if kernel_fwhm is None:
+        plane_fwhm = np.tile(band_fwhm, (n_templates, 1))
+    else:
+        plane_fwhm = np.asarray(kernel_fwhm, dtype=float)
+        if plane_fwhm.shape != (n_templates, n_bands):
+            raise ValueError(f"kernel_fwhm must have shape (n_templates, n_bands), got {plane_fwhm.shape}")
+    if np.ndim(dilation_radius) != 0 and np.shape(dilation_radius) != (n_templates,):
+        raise ValueError(
+            "dilation_radius must be a scalar or have one value per template, "
+            f"got {np.shape(dilation_radius)}"
+        )
     if min_separation is None:
         min_separation = band_fwhm.min() * 0.84932
     if origin is None:
         origin = (0, 0)
-    if bad_pixel_mask is not None and bad_pixel_mask.shape != images.shape:
-        raise ValueError("bad_pixel_mask must have the same shape as images")
-    starlets, sigma = _build_detection_starlets(
-        images,
-        variance,
-        scales=scales,
-        generation=generation,
-        variance_mode=variance_mode,
-    )
-    significance_map = _build_significance_map(starlets, sigma, first_scale=first_scale)
+    if bad_pixel_mask is not None and bad_pixel_mask.shape != detection_image.shape[1:]:
+        raise ValueError("bad_pixel_mask must have the shape (n_bands, Ny, Nx) of detection_image")
+    significance_map = _build_significance_map(detection_image, sigma)
     candidates, footprint_mask = _find_peak_candidates(
         significance_map,
         min_separation,
@@ -2423,24 +2597,28 @@ def detect_peaks(
         peak_thresh,
         footprint_thresh,
         kappa,
-        first_scale,
         origin,
         bad_pixel_mask,
         dilation_radius,
     )
-    n_bands = significance_map.shape[1] - 1
     positions, peaks, pairs, components = _group_peaks(
-        candidates, n_bands, first_scale, band_fwhm, radius_rule, search_cap, count_covers
+        candidates,
+        n_bands,
+        band_fwhm,
+        template_radius,
+        plane_fwhm,
+        radius_rule,
+        search_cap,
+        count_covers,
     )
     footprints = _build_footprints(footprint_mask, peaks, origin)
-    # Only the finest scale searched separates the pieces of a galaxy from
-    # the sky while keeping them connected; coarser scales merge neighbors.
+    # Only the narrowest template separates the pieces of a galaxy from the
+    # sky while keeping them connected; wider templates merge neighbors.
     find_structures(peaks, significance_map[0, -1], origin, structure_thresh)
-    link_scales = np.arange(first_scale, first_scale + significance_map.shape[0])
     metadata = {
         "psf_fwhm": band_fwhm.tolist(),
-        "link_radius_scales": link_scales.tolist(),
-        "link_radius": np.atleast_1d(_link_radius(link_scales, link_fwhm)).tolist(),
+        "link_radius": template_radius.tolist(),
+        "kernel_fwhm": plane_fwhm.tolist(),
         "min_separation": float(min_separation),
         "radius_rule": radius_rule,
         "search_cap": int(search_cap),
@@ -2452,8 +2630,6 @@ def detect_peaks(
         positions=positions,
         candidates=candidates,
         significance_map=significance_map,
-        starlets=starlets,
-        sigma=sigma,
         pairs=pairs,
         components=components,
         metadata=metadata,
