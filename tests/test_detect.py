@@ -31,7 +31,6 @@ from lsst.scarlet.lite.detect import (
     PAIR_DTYPE,
     POSITION_DTYPE,
     SIGMA_TO_FWHM,
-    _build_detection_starlets,
     _build_footprints,
     _build_pairs,
     _build_significance_map,
@@ -44,21 +43,23 @@ from lsst.scarlet.lite.detect import (
     _find_peak_candidates,
     _group_peaks,
     _link_fractions,
-    _link_radius,
     _locate_peaks,
     _max_shared_plane,
     _plane_flags,
-    _starlet_kernel_fwhm,
     _starlet_scale_factors,
     _unambiguous_members,
     bbox_to_bounds,
     bounds_to_bbox,
+    build_compensated_gaussians,
+    build_detection_starlets,
     detect_footprints,
     detect_peaks,
     find_structures,
     footprints_to_image,
     get_detect_wavelets,
     get_wavelets,
+    starlet_kernel_fwhm,
+    starlet_link_radius,
 )
 from lsst.scarlet.lite.detect_pybind11 import (
     Footprint,
@@ -524,8 +525,8 @@ class TestPeakDetection(ScarletTestCase):
         measured = np.array([c[50:-50, 50:-50].var() for c in coeffs])
         assert_allclose(measured, factors * v, rtol=0.05)
 
-    def test_build_detection_starlets(self):
-        starlets, sigma = _build_detection_starlets(self.images, self.variance, scales=3)
+    def testbuild_detection_starlets(self):
+        starlets, sigma = build_detection_starlets(self.images, self.variance, scales=3)
         self.assertEqual(starlets.shape, (4, self.n_bands) + self.shape)
         self.assertEqual(sigma.shape, (4, self.n_bands, 1, 1))
 
@@ -536,7 +537,7 @@ class TestPeakDetection(ScarletTestCase):
         assert_allclose(sigma[..., 0, 0], expected, rtol=1e-4)
 
     def test_build_detection_starlets_per_pixel_variance(self):
-        starlets, sigma = _build_detection_starlets(
+        starlets, sigma = build_detection_starlets(
             self.images, self.variance, scales=3, variance_mode="pixel"
         )
         self.assertEqual(sigma.shape, (4, self.n_bands) + self.shape)
@@ -546,7 +547,7 @@ class TestPeakDetection(ScarletTestCase):
         rng = np.random.default_rng(1)
         variance = rng.uniform(0.5, 2.0, (self.n_bands,) + self.shape)
         variance[:, 20:24, 30:34] = 500.0
-        _, sigma = _build_detection_starlets(self.images, variance, scales=3, variance_mode="pixel")
+        _, sigma = build_detection_starlets(self.images, variance, scales=3, variance_mode="pixel")
         delta = np.zeros((129, 129))
         delta[64, 64] = 1
         kernels = starlet_transform(delta, scales=3)
@@ -559,8 +560,8 @@ class TestPeakDetection(ScarletTestCase):
         # edges than the widest kernel reaches (46 pixels at scale 3).
         images = np.zeros((1, 160, 160), dtype=np.float32)
         flat = np.full(images.shape, 4.0)
-        _, by_pixel = _build_detection_starlets(images, flat, scales=3, variance_mode="pixel")
-        _, by_median = _build_detection_starlets(images, flat, scales=3, variance_mode="median")
+        _, by_pixel = build_detection_starlets(images, flat, scales=3, variance_mode="pixel")
+        _, by_median = build_detection_starlets(images, flat, scales=3, variance_mode="median")
         interior = by_pixel[..., 50:-50, 50:-50]
         assert_allclose(interior, np.broadcast_to(by_median, interior.shape), rtol=1e-5)
 
@@ -569,25 +570,111 @@ class TestPeakDetection(ScarletTestCase):
         # with no finite variance under its kernel is infinite.
         variance = self.variance.copy()
         variance[:, :10, :10] = np.nan
-        _, sigma = _build_detection_starlets(self.images, variance, scales=3, variance_mode="pixel")
+        _, sigma = build_detection_starlets(self.images, variance, scales=3, variance_mode="pixel")
         self.assertTrue(np.all(np.isfinite(sigma[:, :, 10:, 10:])))
         variance[:] = np.nan
-        _, sigma = _build_detection_starlets(self.images, variance, scales=3, variance_mode="pixel")
+        _, sigma = build_detection_starlets(self.images, variance, scales=3, variance_mode="pixel")
         self.assertFalse(np.all(np.isfinite(sigma)))
 
     def test_build_detection_starlets_ignores_nan_variance(self):
         variance = self.variance.copy()
         variance[:, :10, :10] = np.nan
-        _, sigma = _build_detection_starlets(self.images, variance, scales=3)
+        _, sigma = build_detection_starlets(self.images, variance, scales=3)
         self.assertFalse(np.any(np.isnan(sigma)))
 
     def test_build_detection_starlets_validation(self):
         with self.assertRaises(ValueError):
-            _build_detection_starlets(self.images, self.variance[:, :10, :10])
+            build_detection_starlets(self.images, self.variance[:, :10, :10])
         with self.assertRaises(ValueError):
-            _build_detection_starlets(self.images[0], self.variance[0])
+            build_detection_starlets(self.images[0], self.variance[0])
         with self.assertRaises(ValueError):
-            _build_detection_starlets(self.images, self.variance, variance_mode="rms")
+            build_detection_starlets(self.images, self.variance, variance_mode="rms")
+
+    def test_build_compensated_gaussians(self):
+        psf_sigma = [1.5, 2.0, 2.5]
+        filtered, sigma = build_compensated_gaussians(self.images, self.variance, psf_sigma)
+        self.assertEqual(filtered.shape, (1, self.n_bands) + self.shape)
+        self.assertEqual(filtered.dtype, self.images.dtype)
+        self.assertEqual(sigma.shape, (1, self.n_bands, 1, 1))
+
+        # The filter sums to zero, so a flat background is removed away from
+        # the zero-padded edge.
+        flat = np.full_like(self.images, 7.0)
+        offset, _ = build_compensated_gaussians(flat, self.variance, psf_sigma)
+        assert_allclose(offset[0, :, 24:-24, 24:-24], 0, atol=1e-5)
+
+        # White noise standardized by sigma has unit variance, in both modes.
+        rng = np.random.default_rng(0)
+        band_std = np.array([1.0, 2.0, 3.0])
+        noise = rng.standard_normal((3, 512, 512)) * band_std[:, None, None]
+        variance = np.broadcast_to((band_std**2)[:, None, None], noise.shape)
+        for mode in ("median", "pixel"):
+            filtered, sigma = build_compensated_gaussians(noise, variance, psf_sigma, variance_mode=mode)
+            standardized = (filtered / sigma)[0, :, 50:-50, 50:-50]
+            assert_allclose(standardized.std(axis=(1, 2)), 1, rtol=0.05)
+
+    def test_build_compensated_gaussians_pixel_variance(self):
+        # A flat variance plane gives the stationary noise away from the edge,
+        # and the noise follows a step in the variance.
+        by_median = build_compensated_gaussians(self.images, self.variance, 2.0)[1]
+        by_pixel = build_compensated_gaussians(self.images, self.variance, 2.0, variance_mode="pixel")[1]
+        self.assertEqual(by_pixel.shape, (1, self.n_bands) + self.shape)
+        interior = (slice(None), slice(None), slice(20, -20), slice(20, -20))
+        assert_allclose(by_pixel[interior], np.broadcast_to(by_median, by_pixel.shape)[interior], rtol=1e-5)
+
+        variance = self.variance.copy()
+        variance[:, :, :32] *= 4.0
+        stepped = build_compensated_gaussians(self.images, variance, 2.0, variance_mode="pixel")[1]
+        assert_allclose(stepped[0, :, 32, 16], 2 * stepped[0, :, 32, 48], rtol=1e-5)
+
+        # No finite variance under the kernel leaves no information.
+        variance = np.full_like(self.variance, np.nan)
+        empty = build_compensated_gaussians(self.images, variance, 2.0, variance_mode="pixel")[1]
+        self.assertTrue(np.all(np.isinf(empty)))
+
+    def test_build_compensated_gaussians_validation(self):
+        with self.assertRaises(ValueError):
+            build_compensated_gaussians(self.images, self.variance[:, :10, :10], 2.0)
+        with self.assertRaises(ValueError):
+            build_compensated_gaussians(self.images, self.variance, 2.0, variance_mode="rms")
+        with self.assertRaisesRegex(ValueError, "one value per band"):
+            build_compensated_gaussians(self.images, self.variance, [2.0, 2.0])
+
+    def test_detect_peaks_compensated_gaussians(self):
+        psf_sigma = 2.5
+        psf_fwhm = psf_sigma * SIGMA_TO_FWHM
+        filtered, sigma = build_compensated_gaussians(self.images, self.variance, psf_sigma)
+        result = detect_peaks(filtered, sigma, peak_thresh=5, footprint_thresh=3, psf_fwhm=psf_fwhm)
+        self.assertEqual(len(result.peaks), len(self.centers))
+        for cy, cx in self.centers:
+            matched = [p for p in result.peaks if abs(p["y"] - cy) <= 1 and abs(p["x"] - cx) <= 1]
+            self.assertEqual(len(matched), 1)
+        assert_array_equal(result.peaks["template"], 0)
+        # Without the template widths, every template takes the PSF's.
+        self.assertEqual(result.metadata["link_radius"], [psf_fwhm])
+        self.assertEqual(result.metadata["kernel_fwhm"], [[psf_fwhm] * self.n_bands])
+
+        # The position error follows the supplied width.
+        wide = detect_peaks(
+            filtered,
+            sigma,
+            peak_thresh=5,
+            footprint_thresh=3,
+            psf_fwhm=psf_fwhm,
+            kernel_fwhm=np.full((1, self.n_bands), 2 * psf_fwhm),
+        )
+        assert_allclose(wide.peaks["stat_err_x"], 2 * result.peaks["stat_err_x"])
+
+    def test_detect_peaks_scale_validation(self):
+        starlets, sigma = build_detection_starlets(self.images, self.variance, scales=3)
+        with self.assertRaisesRegex(ValueError, "4D"):
+            detect_peaks(starlets[1], sigma[1])
+        with self.assertRaisesRegex(ValueError, "link_radius"):
+            detect_peaks(starlets[1:-1], sigma[1:-1], link_radius=[4.0])
+        with self.assertRaisesRegex(ValueError, "kernel_fwhm"):
+            detect_peaks(starlets[1:-1], sigma[1:-1], kernel_fwhm=np.ones((1, self.n_bands)))
+        with self.assertRaisesRegex(ValueError, "dilation_radius"):
+            detect_peaks(starlets[1:-1], sigma[1:-1], dilation_radius=[1.0, 2.0, 4.0])
 
     def test_chi2_log_survival(self):
         c = np.array([0.5, 2.0, 8.0, 20.0])
@@ -649,11 +736,10 @@ class TestPeakDetection(ScarletTestCase):
         self.assertFalse(np.any(np.isnan(out[[0, 1, 3, 4]])))
 
     def test_build_significance_map(self):
-        starlets, sigma = _build_detection_starlets(self.images, self.variance, scales=3)
-        smap = _build_significance_map(starlets, sigma, first_scale=1)
+        starlets, sigma = build_detection_starlets(self.images, self.variance, scales=3)
+        smap = _build_significance_map(starlets[1:-1], sigma[1:-1])
 
-        # The finest ``first_scale`` scales and the coarse residual are
-        # dropped, and a chi coadd plane is appended to the bands.
+        # A chi coadd plane is appended to the bands of each scale.
         self.assertEqual(smap.shape, (2, self.n_bands + 1) + self.shape)
         self.assertEqual(smap.dtype, np.float32)
 
@@ -671,8 +757,8 @@ class TestPeakDetection(ScarletTestCase):
         # its shape and standardizes against the variance plane.
         variance = self.variance.copy()
         variance[:, :, :32] *= 4.0
-        starlets, sigma = _build_detection_starlets(self.images, variance, scales=3, variance_mode="pixel")
-        smap = _build_significance_map(starlets, sigma, first_scale=1)
+        starlets, sigma = build_detection_starlets(self.images, variance, scales=3, variance_mode="pixel")
+        smap = _build_significance_map(starlets[1:-1], sigma[1:-1])
 
         self.assertEqual(smap.shape, (2, self.n_bands + 1) + self.shape)
         standardized = starlets[1:-1] / sigma[1:-1]
@@ -680,8 +766,8 @@ class TestPeakDetection(ScarletTestCase):
 
         # The deeper half is divided by a smaller noise, so it is not the same
         # map the stationary noise would have given.
-        _, flat_sigma = _build_detection_starlets(self.images, variance, scales=3)
-        flat_map = _build_significance_map(starlets, flat_sigma, first_scale=1)
+        _, flat_sigma = build_detection_starlets(self.images, variance, scales=3)
+        flat_map = _build_significance_map(starlets[1:-1], flat_sigma[1:-1])
         self.assertFalse(np.allclose(smap, flat_map))
 
     def test_find_peak_candidates(self):
@@ -709,7 +795,6 @@ class TestPeakDetection(ScarletTestCase):
             min_area=1,
             peak_thresh=5,
             footprint_thresh=3,
-            first_scale=1,
         )
         self.assertEqual(candidates.dtype, CANDIDATE_DTYPE)
         # The mask is the union of both planes' footprints above
@@ -718,8 +803,8 @@ class TestPeakDetection(ScarletTestCase):
         assert_array_equal(footprint_mask, np.any(significance_map[0] > 3, axis=0))
         # The empty middle band contributes nothing.
         self.assertEqual(np.sum(candidates["band"] == 1), 0)
-        # Candidates are labeled with the offset starlet scale.
-        assert_array_equal(np.unique(candidates["scale"]), [1])
+        # Candidates are labeled with the index of their template.
+        assert_array_equal(np.unique(candidates["template"]), [0])
 
         band0 = candidates[candidates["band"] == 0]
         self.assertEqual(len(band0), 1)
@@ -847,19 +932,20 @@ class TestPeakDetection(ScarletTestCase):
             _build_footprints(mask, peaks)
 
     def _make_candidates(self, rows):
-        """Build a candidate array from ``(y, x, band, scale, flux)`` rows."""
+        """Build candidates from ``(y, x, band, template, flux)`` rows."""
         candidates = np.zeros(len(rows), dtype=CANDIDATE_DTYPE)
-        for i, (y, x, band, scale, flux) in enumerate(rows):
-            candidates[i] = (y, x, band, scale, flux, np.nan, -1)
+        for i, (y, x, band, template, flux) in enumerate(rows):
+            candidates[i] = (y, x, band, template, flux, np.nan, -1)
         return candidates
 
     def _make_positions(self, rows):
-        """Build positions from ``(y, x, scale, peak_sigma, plane_flags)``."""
+        """Build positions from ``(y, x, template, peak_sigma, plane_flags)``
+        rows."""
         positions = np.zeros(len(rows), dtype=POSITION_DTYPE)
-        for i, (y, x, scale, peak_sigma, plane_flags) in enumerate(rows):
+        for i, (y, x, template, peak_sigma, plane_flags) in enumerate(rows):
             positions[i]["y"] = y
             positions[i]["x"] = x
-            positions[i]["scale"] = scale
+            positions[i]["template"] = template
             positions[i]["peak_sigma"] = peak_sigma
             positions[i]["flux"] = peak_sigma
             positions[i]["plane_flags"] = plane_flags
@@ -868,33 +954,33 @@ class TestPeakDetection(ScarletTestCase):
 
     def test_link_radius(self):
         # The PSF FWHM floors the radius at fine scales.
-        self.assertEqual(_link_radius(1, 3.5), 3.5)
+        self.assertEqual(starlet_link_radius(1, 3.5), 3.5)
         # The 2**scale term dominates at coarse scales.
-        self.assertEqual(_link_radius(3, 3.5), 8.0)
+        self.assertEqual(starlet_link_radius(3, 3.5), 8.0)
         # Vectorized over an array of scales.
-        assert_array_equal(_link_radius(np.array([1, 3]), 3.5), [3.5, 8.0])
+        assert_array_equal(starlet_link_radius(np.array([1, 3]), 3.5), [3.5, 8.0])
 
     def test_plane_flags(self):
-        # plane = (scale - first_scale) * (n_bands + 1) + band, so band 0 at
-        # first_scale is plane 0, the chi plane (band 3) is plane 3, and band 0
-        # at the next scale is plane 4.
+        # plane = template * (n_bands + 1) + band, so band 0 of the first
+        # template is plane 0, the chi plane (band 3) is plane 3, and band 0
+        # of the next template is plane 4.
         candidates = self._make_candidates(
             [
+                (0, 0, 0, 0, 1.0),
+                (0, 0, 3, 0, 1.0),
                 (0, 0, 0, 1, 1.0),
-                (0, 0, 3, 1, 1.0),
-                (0, 0, 0, 2, 1.0),
             ]
         )
-        flags = _plane_flags(candidates, n_bands=3, first_scale=1)
+        flags = _plane_flags(candidates, n_bands=3)
         assert_array_equal(flags, [1 << 0, 1 << 3, 1 << 4])
 
         # More than 63 planes cannot fit in an int64 bitmask.
         too_many = self._make_candidates([(0, 0, 0, 20, 1.0)])
         with self.assertRaisesRegex(ValueError, "at most 63 planes"):
-            _plane_flags(too_many, n_bands=3, first_scale=1)
+            _plane_flags(too_many, n_bands=3)
 
     def test_collapse_positions(self):
-        # Two candidates at the same pixel in different bands and scales
+        # Two candidates at the same pixel in different bands and templates
         # collapse to one position; a third at another pixel stays separate.
         candidates = self._make_candidates(
             [
@@ -903,16 +989,17 @@ class TestPeakDetection(ScarletTestCase):
                 (10, 14, 1, 1, 6.0),
             ]
         )
-        positions = _collapse_positions(candidates, n_bands=3, first_scale=1)
+        positions = _collapse_positions(candidates, n_bands=3)
         self.assertEqual(positions.dtype, POSITION_DTYPE)
         self.assertEqual(len(positions), 2)
 
         merged = positions[(positions["y"] == 10) & (positions["x"] == 10)][0]
         self.assertEqual(merged["band_flags"], (1 << 0) | (1 << 2))
-        self.assertEqual(merged["scale_flags"], (1 << 1) | (1 << 2))
+        self.assertEqual(merged["template_flags"], (1 << 1) | (1 << 2))
         self.assertEqual(merged["n_candidates"], 2)
-        # The finest scale wins the position flux; peak_sigma is the brightest.
-        self.assertEqual(merged["scale"], 1)
+        # The first template wins the position flux; peak_sigma is the
+        # brightest.
+        self.assertEqual(merged["template"], 1)
         self.assertAlmostEqual(float(merged["flux"]), 8.0)
         self.assertAlmostEqual(float(merged["peak_sigma"]), 8.0)
         # ``position`` is filled in place, sending the two co-located
@@ -932,7 +1019,7 @@ class TestPeakDetection(ScarletTestCase):
                 (40, 40, 1, 7.0, 0b10),
             ]
         )
-        pairs = _build_pairs(positions, psf_fwhm=3.5, radius_rule="min")
+        pairs = _build_pairs(positions, [2.0, 3.5], "min")
         self.assertEqual(pairs.dtype, PAIR_DTYPE)
         assert_array_equal(pairs["i"], [0, 0, 1])
         assert_array_equal(pairs["j"], [1, 2, 2])
@@ -944,13 +1031,13 @@ class TestPeakDetection(ScarletTestCase):
         # apart link only under the max rule.
         positions = self._make_positions([(10, 10, 1, 8.0, 0b1), (10, 15, 3, 7.0, 0b10)])
         for rule, linked in (("min", False), ("max", True)):
-            pairs = _build_pairs(positions, psf_fwhm=1.0, radius_rule=rule)
+            pairs = _build_pairs(positions, [1.0, 2.0, 4.0, 8.0], rule)
             self.assertEqual(len(pairs), 1)
             self.assertFalse(pairs["within_min"][0])
             self.assertTrue(pairs["within_max"][0])
             self.assertEqual(pairs["linked"][0], linked)
 
-        self.assertEqual(len(_build_pairs(positions[:1], psf_fwhm=1.0, radius_rule="min")), 0)
+        self.assertEqual(len(_build_pairs(positions[:1], [1.0, 2.0], "min")), 0)
 
     @staticmethod
     def _cover(n, edges, **kwargs):
@@ -1090,7 +1177,7 @@ class TestPeakDetection(ScarletTestCase):
     def _locate(self, rows, n_bands, psf_fwhm, ambiguous=None):
         """Locate one peak made of every position of ``rows``."""
         candidates = self._make_candidates(rows)
-        positions = _collapse_positions(candidates, n_bands=n_bands, first_scale=1)
+        positions = _collapse_positions(candidates, n_bands=n_bands)
         positions["peak"] = 0
         if ambiguous is not None:
             positions["ambiguous"] = ambiguous
@@ -1134,13 +1221,34 @@ class TestPeakDetection(ScarletTestCase):
         for scale in (1, 2, 3):
             profile = starlet_transform(delta, scales=scale)[-1].sum(axis=0)
             variance = np.sum(profile * offset**2) / np.sum(profile)
-            fwhm = _starlet_kernel_fwhm(0.0, scale)
+            fwhm = starlet_kernel_fwhm(0.0, scale)
             self.assertAlmostEqual(fwhm / SIGMA_TO_FWHM, np.sqrt(variance))
-        self.assertAlmostEqual(_starlet_kernel_fwhm(3.0, 0), 3.0)
+        self.assertAlmostEqual(starlet_kernel_fwhm(3.0, 0), 3.0)
 
     def _group(self, rows, n_bands, psf_fwhm, **kwargs):
         candidates = self._make_candidates(rows)
-        return candidates, *_group_peaks(candidates, n_bands, 1, np.array(psf_fwhm, dtype=float), **kwargs)
+        fwhm = np.array(psf_fwhm, dtype=float)
+        # The template index doubles as the starlet scale.
+        scales = np.arange(candidates["template"].max() + 1)
+        link_radius = starlet_link_radius(scales, fwhm.max())
+        kernel_fwhm = starlet_kernel_fwhm(fwhm[None, :], scales[:, None])
+        return candidates, *_group_peaks(candidates, n_bands, fwhm, link_radius, kernel_fwhm, **kwargs)
+
+    @staticmethod
+    def _detect(images, variance, scales=3, psf_fwhm=3.5, dilation_radius=0, **kwargs):
+        """Run `detect_peaks` on every starlet scale but the finest."""
+        starlets, sigma = build_detection_starlets(images, variance, scales=scales)
+        searched = np.arange(1, len(starlets) - 1)
+        fwhm = np.broadcast_to(np.asarray(psf_fwhm, dtype=float), (len(images),))
+        return detect_peaks(
+            starlets[searched],
+            sigma[searched],
+            psf_fwhm=psf_fwhm,
+            dilation_radius=dilation_radius * 2.0 ** (searched - 1),
+            link_radius=starlet_link_radius(searched, fwhm.max()),
+            kernel_fwhm=starlet_kernel_fwhm(fwhm[None, :], searched[:, None]),
+            **kwargs,
+        )
 
     def test_group_peaks_absorbs_coarse_midpoint(self):
         # Two sources resolved in the fine planes, 6 pixels apart, with a
@@ -1222,7 +1330,7 @@ class TestPeakDetection(ScarletTestCase):
         self.assertEqual((peak["y"], peak["x"]), (10, 10))
 
         def sigma(band, scale, flux):
-            return _starlet_kernel_fwhm(psf_fwhm[band], scale) / (SIGMA_TO_FWHM * flux)
+            return starlet_kernel_fwhm(psf_fwhm[band], scale) / (SIGMA_TO_FWHM * flux)
 
         # Band 0 contributes its better scale only; the bands are combined by
         # inverse variance.
@@ -1259,7 +1367,7 @@ class TestPeakDetection(ScarletTestCase):
         assert_allclose(peaks["nearest_distance_fwhm"], [10, 5])
 
     def test_detect_peaks_groups_sources(self):
-        result = detect_peaks(self.images, self.variance, scales=3, peak_thresh=5, footprint_thresh=3)
+        result = self._detect(self.images, self.variance, scales=3, peak_thresh=5, footprint_thresh=3)
         self.assertEqual(result.peaks.dtype, DETECTION_DTYPE)
         self.assertEqual(result.positions.dtype, POSITION_DTYPE)
 
@@ -1276,7 +1384,7 @@ class TestPeakDetection(ScarletTestCase):
         # These bright sources are seen in all 3 bands and the chi coadd.
         expected_bands = (1 << self.n_bands + 1) - 1
         self.assertEqual(peak["band_flags"], expected_bands)
-        self.assertNotEqual(peak["scale_flags"], 0)
+        self.assertNotEqual(peak["template_flags"], 0)
 
         # Each well-separated source gets its own footprint holding its peak.
         self.assertEqual(len(result.footprints), len(self.centers))
@@ -1290,10 +1398,10 @@ class TestPeakDetection(ScarletTestCase):
 
     def test_detect_peaks_footprints_offset_origin(self):
         origin = (1000, 2000)
-        result = detect_peaks(
+        result = self._detect(
             self.images, self.variance, scales=3, peak_thresh=5, footprint_thresh=3, origin=origin
         )
-        reference = detect_peaks(self.images, self.variance, scales=3, peak_thresh=5, footprint_thresh=3)
+        reference = self._detect(self.images, self.variance, scales=3, peak_thresh=5, footprint_thresh=3)
         self.assertEqual(len(result.footprints), len(reference.footprints))
         for footprint, ref in zip(result.footprints, reference.footprints):
             self.assertBoxEqual(footprint.bbox, ref.bbox + origin)
@@ -1313,14 +1421,14 @@ class TestPeakDetection(ScarletTestCase):
         for cy, cx in [(24, 18), (24, 30)]:
             images += 40.0 * np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / (2 * 2.5**2)).astype(np.float32)
         variance = np.ones_like(images)
-        result = detect_peaks(images, variance, scales=3, peak_thresh=5, footprint_thresh=3)
+        result = self._detect(images, variance, scales=3, peak_thresh=5, footprint_thresh=3)
         self.assertEqual(len(result.peaks), 2)
         self.assertEqual(len(result.footprints), 1)
         assert_array_equal(result.peaks["footprint"], 0)
         self.assertEqual(len(result.footprints[0].peaks), 2)
 
     def test_detect_peaks_retraceable(self):
-        result = detect_peaks(self.images, self.variance, scales=3, peak_thresh=5, footprint_thresh=3)
+        result = self._detect(self.images, self.variance, scales=3, peak_thresh=5, footprint_thresh=3)
         # Every position is assigned to a peak in this clean blend.
         assert_array_equal(result.candidates["position"] >= 0, True)
         for peak_id, peak in enumerate(result.peaks):
@@ -1334,7 +1442,7 @@ class TestPeakDetection(ScarletTestCase):
 
     def test_detect_peaks_graph_products(self):
         psf_fwhm = [3.0, 3.5, 4.0]
-        result = detect_peaks(
+        result = self._detect(
             self.images, self.variance, scales=3, peak_thresh=5, footprint_thresh=3, psf_fwhm=psf_fwhm
         )
         self.assertEqual(result.pairs.dtype, PAIR_DTYPE)
@@ -1344,7 +1452,6 @@ class TestPeakDetection(ScarletTestCase):
         self.assertEqual(result.positions["component"].max() + 1, len(result.components))
         self.assertEqual(result.metadata["psf_fwhm"], psf_fwhm)
         self.assertEqual(result.metadata["radius_rule"], "min")
-        self.assertEqual(result.metadata["link_radius_scales"], [1, 2])
         assert_allclose(result.metadata["link_radius"], [4.0, 4.0])
         self.assertAlmostEqual(result.metadata["min_separation"], 3.0 * 0.84932)
 
@@ -1409,29 +1516,30 @@ class TestPeakDetection(ScarletTestCase):
         for cy, cx in [(24, 24), (24, 32), (24, 40)]:
             images += 40.0 * np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / (2 * 2.5**2)).astype(np.float32)
         variance = np.ones_like(images)
-        result = detect_peaks(images, variance, scales=3, peak_thresh=5, footprint_thresh=3)
+        result = self._detect(images, variance, scales=3, peak_thresh=5, footprint_thresh=3)
         self.assertEqual(len(result.peaks), 3)
         assert_array_equal(result.peaks["structure_id"], 1)
         assert_array_equal(result.peaks["structure_peaks"], 3)
         self.assertEqual(result.metadata["structure_thresh"], 1.0)
 
         # Well separated sources each get a structure of their own.
-        result = detect_peaks(self.images, self.variance, scales=3, peak_thresh=5, footprint_thresh=3)
+        result = self._detect(self.images, self.variance, scales=3, peak_thresh=5, footprint_thresh=3)
         assert_array_equal(np.sort(result.peaks["structure_id"]), [1, 2, 3])
         assert_array_equal(result.peaks["structure_peaks"], 1)
 
     def test_detect_peaks_validation(self):
+        starlets, sigma = build_detection_starlets(self.images, self.variance, scales=3)
         with self.assertRaisesRegex(ValueError, "one value per band"):
-            detect_peaks(self.images, self.variance, psf_fwhm=[3.0, 3.0])
+            detect_peaks(starlets[1:-1], sigma[1:-1], psf_fwhm=[3.0, 3.0])
         with self.assertRaisesRegex(ValueError, "radius_rule"):
-            detect_peaks(self.images, self.variance, radius_rule="mean")
+            self._detect(self.images, self.variance, radius_rule="mean")
 
     def test_detect_peaks_empty(self):
         # A pure-noise floor with a threshold nothing clears yields no peaks
         # but still well-formed tables.
         images = np.zeros((self.n_bands,) + self.shape, dtype=np.float32)
         variance = np.ones_like(images)
-        result = detect_peaks(images, variance, scales=3, peak_thresh=5, footprint_thresh=3)
+        result = self._detect(images, variance, scales=3, peak_thresh=5, footprint_thresh=3)
         self.assertEqual(len(result.candidates), 0)
         self.assertEqual(len(result.positions), 0)
         self.assertEqual(len(result.peaks), 0)
@@ -1476,7 +1584,6 @@ class TestPeakDetection(ScarletTestCase):
             min_area=1,
             peak_thresh=5,
             footprint_thresh=3,
-            first_scale=1,
             bad_pixel_mask=bad,
             dilation_radius=2.0,
         )
@@ -1499,17 +1606,17 @@ class TestPeakDetection(ScarletTestCase):
         bad = np.zeros((n_bands, ny, nx), dtype=bool)
         bad[0, center[0], center[1] - 5] = True
 
-        kw = dict(min_separation=1, min_area=1, peak_thresh=5, footprint_thresh=3, first_scale=1)
+        kw = dict(min_separation=1, min_area=1, peak_thresh=5, footprint_thresh=3)
         # A radius short of the peak leaves it; one that reaches it drops it.
         near, _ = _find_peak_candidates(significance_map, bad_pixel_mask=bad, dilation_radius=2.0, **kw)
         far, _ = _find_peak_candidates(significance_map, bad_pixel_mask=bad, dilation_radius=5.0, **kw)
         self.assertEqual(np.sum(near["band"] == 0), 1)
         self.assertEqual(np.sum(far["band"] == 0), 0)
 
-    def test_find_peak_candidates_dilation_grows_with_scale(self):
-        # The same peak and bad pixel in two scales. The bad pixel is beyond
-        # the base radius but within its doubling at the next scale, so the
-        # peak survives at the finer scale and is suppressed at the coarser.
+    def test_find_peak_candidates_dilation_per_template(self):
+        # The same peak and bad pixel in two templates. The bad pixel is
+        # beyond the first template's radius but within the second's, so the
+        # peak survives in the first template and is suppressed in the second.
         ny, nx = 40, 40
         n_bands = 1
         significance_map = np.zeros((2, n_bands + 1, ny, nx), dtype=np.float32)
@@ -1518,7 +1625,7 @@ class TestPeakDetection(ScarletTestCase):
         bump = 10.0 * np.exp(-((yy - center[0]) ** 2 + (xx - center[1]) ** 2) / (2 * 2.0**2))
         significance_map[0, 0] = bump
         significance_map[1, 0] = bump
-        # Six pixels away: outside a base radius of 4, inside its double of 8.
+        # Six pixels away: outside a radius of 4, inside a radius of 8.
         bad = np.zeros((n_bands, ny, nx), dtype=bool)
         bad[0, center[0], center[1] - 6] = True
 
@@ -1528,12 +1635,11 @@ class TestPeakDetection(ScarletTestCase):
             min_area=1,
             peak_thresh=5,
             footprint_thresh=3,
-            first_scale=1,
             bad_pixel_mask=bad,
-            dilation_radius=4.0,
+            dilation_radius=[4.0, 8.0],
         )
         band0 = candidates[candidates["band"] == 0]
-        assert_array_equal(np.sort(band0["scale"]), [1])
+        assert_array_equal(np.sort(band0["template"]), [0])
 
     def test_detect_peaks_bad_pixel_mask_keeps_clean_band(self):
         # Mark the first source bad in every band but one; it stays detected,
@@ -1542,7 +1648,7 @@ class TestPeakDetection(ScarletTestCase):
         cy, cx = self.centers[0]
         bad[1:, cy - 3 : cy + 4, cx - 3 : cx + 4] = True
 
-        result = detect_peaks(
+        result = self._detect(
             self.images,
             self.variance,
             scales=3,
@@ -1558,9 +1664,5 @@ class TestPeakDetection(ScarletTestCase):
         self.assertEqual(matched[0]["band_flags"], 1 << 0)
 
     def test_detect_peaks_bad_pixel_mask_validation(self):
-        with self.assertRaisesRegex(ValueError, "same shape as images"):
-            detect_peaks(
-                self.images,
-                self.variance,
-                bad_pixel_mask=np.zeros(self.shape, dtype=bool),
-            )
+        with self.assertRaisesRegex(ValueError, "bad_pixel_mask must have the shape"):
+            self._detect(self.images, self.variance, bad_pixel_mask=np.zeros(self.shape, dtype=bool))
