@@ -72,6 +72,7 @@ from lsst.scarlet.lite.utils import integrated_circular_gaussian
 from lsst.scarlet.lite.wavelet import starlet_transform
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy import stats
+from scipy.signal import fftconvolve
 from utils import ScarletTestCase
 
 
@@ -540,17 +541,39 @@ class TestPeakDetection(ScarletTestCase):
         )
         self.assertEqual(sigma.shape, (4, self.n_bands) + self.shape)
 
-        # sigma_{j,b}(x) = sqrt(F_j * var_b(x)), the same factors applied to
-        # the variance plane rather than to one value per band.
-        factors = _starlet_scale_factors(3)
-        expected = np.sqrt(factors[:, None, None, None] * self.variance[None])
-        assert_allclose(sigma, expected, rtol=1e-4)
+        # sigma_{j,b}**2 is var_b convolved with the square of the kernel the
+        # transform applies, read off a delta, with zeros beyond the edge.
+        rng = np.random.default_rng(1)
+        variance = rng.uniform(0.5, 2.0, (self.n_bands,) + self.shape)
+        variance[:, 20:24, 30:34] = 500.0
+        _, sigma = _build_detection_starlets(self.images, variance, scales=3, variance_mode="pixel")
+        delta = np.zeros((129, 129))
+        delta[64, 64] = 1
+        kernels = starlet_transform(delta, scales=3)
+        for j, kernel in enumerate(kernels):
+            for b in range(self.n_bands):
+                expected = np.sqrt(fftconvolve(variance[b], kernel**2, mode="same"))
+                assert_allclose(sigma[j, b], expected, rtol=1e-4)
 
-        # A flat variance plane makes the two modes agree.
-        flat = np.full_like(self.variance, 4.0)
-        _, by_pixel = _build_detection_starlets(self.images, flat, scales=3, variance_mode="pixel")
-        _, by_median = _build_detection_starlets(self.images, flat, scales=3, variance_mode="median")
-        assert_allclose(by_pixel, np.broadcast_to(by_median, by_pixel.shape), rtol=1e-6)
+        # A flat variance plane makes the two modes agree farther from the
+        # edges than the widest kernel reaches (46 pixels at scale 3).
+        images = np.zeros((1, 160, 160), dtype=np.float32)
+        flat = np.full(images.shape, 4.0)
+        _, by_pixel = _build_detection_starlets(images, flat, scales=3, variance_mode="pixel")
+        _, by_median = _build_detection_starlets(images, flat, scales=3, variance_mode="median")
+        interior = by_pixel[..., 50:-50, 50:-50]
+        assert_allclose(interior, np.broadcast_to(by_median, interior.shape), rtol=1e-5)
+
+    def test_build_detection_starlets_pixel_nan_variance(self):
+        # A NaN pixel adds no variance to its neighbours, and a coefficient
+        # with no finite variance under its kernel is infinite.
+        variance = self.variance.copy()
+        variance[:, :10, :10] = np.nan
+        _, sigma = _build_detection_starlets(self.images, variance, scales=3, variance_mode="pixel")
+        self.assertTrue(np.all(np.isfinite(sigma[:, :, 10:, 10:])))
+        variance[:] = np.nan
+        _, sigma = _build_detection_starlets(self.images, variance, scales=3, variance_mode="pixel")
+        self.assertFalse(np.all(np.isfinite(sigma)))
 
     def test_build_detection_starlets_ignores_nan_variance(self):
         variance = self.variance.copy()

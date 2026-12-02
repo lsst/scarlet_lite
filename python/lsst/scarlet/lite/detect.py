@@ -30,7 +30,7 @@ import numpy as np
 from deprecated.sphinx import deprecated  # type: ignore
 from lsst.scarlet.lite.detect_pybind11 import Footprint, Peak, get_footprints  # type: ignore
 from scipy import special
-from scipy.ndimage import binary_dilation, label
+from scipy.ndimage import binary_dilation, convolve1d, label
 from scipy.sparse import csr_array
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
@@ -601,6 +601,94 @@ def _starlet_scale_factors(scales: int, generation: int = 2) -> np.ndarray:
     return np.sum(coeffs**2, axis=(1, 2))
 
 
+def _squared_starlet_kernel_terms(scales: int, generation: int = 2) -> list[list[tuple[float, np.ndarray]]]:
+    """Separable terms of the squared effective kernel at each starlet scale.
+
+    Parameters
+    ----------
+    scales :
+        The number of wavelet scales. The result has ``scales + 1`` entries
+        to account for the coarse scale.
+    generation :
+        The generation of the starlet transform, either ``1`` or ``2``.
+
+    Returns
+    -------
+    terms :
+        For each scale ``j``, a list of ``(weight, u)`` pairs with ``u`` an
+        odd-length, centred 1D kernel, such that
+        ``K_j**2 = sum(weight * outer(u, u))``.
+
+    Notes
+    -----
+    The transform smooths with the separable B3 spline ``h_j`` (dilated by
+    ``2**j``), so the smoothing kernel at scale ``j`` is ``outer(g_j, g_j)``
+    with ``g_0`` a delta and ``g_{j+1} = g_j * h_j``. The wavelet kernel is
+    ``K_j = outer(g_j, g_j) - outer(a_j, a_j)``, where ``a_j`` is
+    ``g_{j+1} * h_j`` for the second generation and ``g_{j+1}`` for the
+    first. Its square expands into three separable terms, and the coarse
+    scale ``K_J = outer(g_J, g_J)`` into one.
+    """
+    h1d = np.array([1.0 / 16, 1.0 / 4, 3.0 / 8, 1.0 / 4, 1.0 / 16])
+
+    def dilated(j):
+        kernel = np.zeros(4 * 2**j + 1)
+        kernel[:: 2**j] = h1d
+        return kernel
+
+    def centre_pad(kernel, size):
+        pad = (size - kernel.size) // 2
+        return np.pad(kernel, pad)
+
+    def trim(kernel):
+        nonzero = np.flatnonzero(kernel)
+        half = max(kernel.size // 2 - nonzero[0], nonzero[-1] - kernel.size // 2)
+        return kernel[kernel.size // 2 - half : kernel.size // 2 + half + 1]
+
+    terms = []
+    g = np.ones(1)
+    for j in range(scales):
+        g_next = np.convolve(g, dilated(j))
+        a = np.convolve(g_next, dilated(j)) if generation == 2 else g_next
+        g_full = centre_pad(g, a.size)
+        terms.append([(1.0, trim(g_full**2)), (-2.0, trim(g_full * a)), (1.0, trim(a**2))])
+        g = g_next
+    terms.append([(1.0, g**2)])
+    return terms
+
+
+def _convolve_squared_starlet_kernels(variance: np.ndarray, scales: int, generation: int = 2) -> np.ndarray:
+    """Convolve a variance plane with the squared starlet kernel at each scale.
+
+    Parameters
+    ----------
+    variance :
+        The 2D per-pixel variance. Non-finite pixels contribute no variance.
+    scales :
+        The number of wavelet scales.
+    generation :
+        The generation of the starlet transform, either ``1`` or ``2``.
+
+    Returns
+    -------
+    coefficient_variance :
+        The variance of the starlet coefficients, with shape
+        ``(scales + 1, Ny, Nx)``.
+
+    Notes
+    -----
+    Pixels beyond the image edge are zero, as in the transform itself.
+    """
+    variance = np.nan_to_num(np.asarray(variance, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    result = np.zeros((scales + 1,) + variance.shape)
+    for j, scale_terms in enumerate(_squared_starlet_kernel_terms(scales, generation)):
+        for weight, kernel in scale_terms:
+            rows = convolve1d(variance, kernel, axis=1, mode="constant")
+            result[j] += weight * convolve1d(rows, kernel, axis=0, mode="constant")
+    # The terms cancel to within rounding where the variance is near zero.
+    return np.maximum(result, 0)
+
+
 def _build_detection_starlets(
     images: np.ndarray,
     variance: np.ndarray,
@@ -622,7 +710,8 @@ def _build_detection_starlets(
         The generation of the starlet transform, either ``1`` or ``2``.
     variance_mode :
         How ``variance`` is reduced to a coefficient noise. ``"median"`` takes
-        one value per band, ``"pixel"`` keeps the variance plane per pixel.
+        one value per band, ``"pixel"`` propagates the variance plane through
+        the transform pixel by pixel.
 
     Returns
     -------
@@ -643,20 +732,15 @@ def _build_detection_starlets(
 
     Notes
     -----
-    The coefficient noise is ``sigma_{j,b} = sqrt(F_j * var_b)``, where ``F_j``
-    is the per-scale factor from ``_starlet_scale_factors``.
+    With ``variance_mode="median"`` the coefficient noise is
+    ``sigma_{j,b} = sqrt(F_j * nanmedian(var_b))``, where ``F_j`` is the
+    per-scale factor from ``_starlet_scale_factors``. This treats the noise as
+    stationary within a band.
 
-    With ``variance_mode="median"`` the variance is a single
-    ``nanmedian(var_b)`` per band, which treats the noise as stationary within
-    a band. With ``"pixel"`` the variance plane is used as it stands, which
-    follows a varying depth at the memory cost of a ``sigma`` that is as
-    large as ``starlets``.
-
-    Neither is the exact coefficient noise, which is ``var_b`` convolved with
-    the square of the effective kernel at each scale. Both approximate that by
-    the scalar ``F_j``, so ``"pixel"`` is the better estimate only where the
-    variance is smooth across a kernel, and the kernel doubles in width with
-    every scale.
+    With ``"pixel"`` it is the exact coefficient noise of uncorrelated pixels,
+    ``sigma_{j,b} = sqrt(K_j**2 conv var_b)`` with ``K_j`` the effective kernel
+    at scale ``j``, at the memory cost of a ``sigma`` as large as
+    ``starlets``.
     """
     if images.shape != variance.shape:
         raise ValueError("images and variance must have the same shape")
@@ -669,12 +753,18 @@ def _build_detection_starlets(
     # The transform caps the scale count at the image size, so read the
     # realized number of scales back off the coefficients.
     realized_scales = starlets.shape[0] - 1
-    factors = _starlet_scale_factors(realized_scales, generation=generation)
     if variance_mode == "median":
+        factors = _starlet_scale_factors(realized_scales, generation=generation)
         band_variance = np.nanmedian(variance, axis=(1, 2))[:, None, None]
-    else:
-        band_variance = variance
-    sigma = np.sqrt(factors[:, None, None, None] * band_variance[None]).astype(starlets.dtype)
+        sigma = np.sqrt(factors[:, None, None, None] * band_variance[None]).astype(starlets.dtype)
+        return starlets, sigma
+
+    sigma = np.empty(starlets.shape, dtype=starlets.dtype)
+    for b, band_variance in enumerate(variance):
+        sigma[:, b] = np.sqrt(_convolve_squared_starlet_kernels(band_variance, realized_scales, generation))
+    # No variance anywhere under the kernel means the coefficient carries no
+    # information
+    sigma[sigma == 0] = np.inf
     return starlets, sigma
 
 
