@@ -211,7 +211,7 @@ class ImagePsf(Psf):
         # Built on first use by the corresponding properties.
         self._fourier: Fourier | None = None
         self._adjoint: ImagePsf | None = None
-        self._convolution_bounds: tuple[int, int, int, int] | None = None
+        self._convolution_bounds: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
 
     @classmethod
     def _from_fourier(cls, fourier: Fourier, bands: tuple, padding: int) -> ImagePsf:
@@ -371,7 +371,7 @@ class ImagePsf(Psf):
         return self._adjoint
 
     @property
-    def bounds(self) -> tuple[int, int, int, int]:
+    def bounds(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """The real-space convolution filter bounds, built on first use."""
         if self._convolution_bounds is None:
             from .observation import get_filter_bounds, get_filter_coords

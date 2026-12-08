@@ -94,7 +94,7 @@ def get_filter_coords(filter_values: np.ndarray, center: tuple[int, int] | None 
     return coords
 
 
-def get_filter_bounds(coords: np.ndarray) -> tuple[int, int, int, int]:
+def get_filter_bounds(coords: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Get the slices in x and y to apply a filter
 
     Parameters
@@ -118,7 +118,9 @@ def get_filter_bounds(coords: np.ndarray) -> tuple[int, int, int, int]:
     return y_start, y_end, x_start, x_end
 
 
-def convolve(image: np.ndarray, psf: np.ndarray, bounds: tuple[int, int, int, int]):
+def convolve(
+    image: np.ndarray, psf: np.ndarray, bounds: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+):
     """Convolve an image with a PSF in real space
 
     Parameters
@@ -589,7 +591,7 @@ class Observation:
         return None if kernel is None else kernel.adjoint.fourier
 
     @property
-    def convolution_bounds(self) -> tuple[int, int, int, int]:
+    def convolution_bounds(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Deprecated bounds of the difference kernel in real space."""
         kernel = self._legacy_diff_kernel("convolution_bounds", "Observation.diff_kernel.bounds")
         if kernel is None:
