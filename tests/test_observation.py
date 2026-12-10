@@ -125,6 +125,23 @@ class TestObservation(ScarletTestCase):
         self.assertBoxEqual(observation.bbox, Box(variance.shape[-2:]))
         self.assertIn(observation.mode, ["fft", "real"])
 
+        # Pixels with a negative or non-finite variance are left out of
+        # the noise.
+        bad_variance = variance.copy()
+        bad_variance[:, 0, 0] = -1
+        bad_variance[:, 0, 1] = np.nan
+        bad_variance[:, 0, 2] = np.inf
+        bad_observation = Observation(
+            self.data.convolved,
+            bad_variance,
+            1 / variance,
+            ImagePsf(self.psfs, bands=self.bands),
+            bands=self.bands,
+        )
+        good = variance.copy()
+        good[:, 0, :3] = np.nan
+        assert_almost_equal(bad_observation.noise_rms, np.nanmean(np.sqrt(good), axis=(1, 2)))
+
         # Set all of the pixels in the model to 1 more than the images,
         # so that images - model = np.ones, meaning the log_likelihood
         # is just half the sum of the weights.

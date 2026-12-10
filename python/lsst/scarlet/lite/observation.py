@@ -222,7 +222,8 @@ class Observation:
         PSF matched coadd, and the scarlet model has the same PSF.
     noise_rms:
         Per-band average noise RMS. If `noise_rms` is `None` then the mean
-        of the sqrt of the variance is used.
+        of the sqrt of the variance is used, without the pixels that have
+        a non-finite or negative variance.
     bbox:
         The bounding box containing the model. If `bbox` is `None` then
         a `Box` is created that is the shape of `images` with an origin
@@ -293,7 +294,11 @@ class Observation:
             raise ValueError("convolution_mode must be either 'fft' or 'real'")
         self.mode = convolution_mode
         if noise_rms is None:
-            noise_rms = np.array([np.mean(np.sqrt(v[np.isfinite(v)])) for v in self.variance.data])
+            # A negative variance has no square root, and a single NaN
+            # would make the mean of the band NaN.
+            noise_rms = np.array(
+                [np.mean(np.sqrt(v[np.isfinite(v) & (v >= 0)])) for v in self.variance.data]
+            )
         self.noise_rms = noise_rms
 
         # Create a difference kernel to convolve the model to the PSF
