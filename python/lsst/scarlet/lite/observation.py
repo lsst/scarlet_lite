@@ -29,6 +29,7 @@ from typing import Any, Final, cast
 
 import numpy as np
 import numpy.typing as npt
+from deprecated.sphinx import deprecated  # type: ignore
 
 from .bbox import Box
 from .fft import Fourier
@@ -296,9 +297,7 @@ class Observation:
         if noise_rms is None:
             # A negative variance has no square root, and a single NaN
             # would make the mean of the band NaN.
-            noise_rms = np.array(
-                [np.mean(np.sqrt(v[np.isfinite(v) & (v >= 0)])) for v in self.variance.data]
-            )
+            noise_rms = np.array([np.mean(np.sqrt(v[np.isfinite(v) & (v >= 0)])) for v in self.variance.data])
         self.noise_rms = noise_rms
 
         # Create a difference kernel to convolve the model to the PSF
@@ -546,61 +545,47 @@ class Observation:
         """The dtype of the observation is the dtype of the images"""
         return self.images.dtype
 
-    def _legacy_diff_kernel(self, name: str, replacement: str) -> ImagePsf | None:
-        """Warn that a legacy kernel attribute is deprecated.
-
-        Parameters
-        ----------
-        name:
-            Name of the deprecated attribute.
-        replacement:
-            The expression to use in its place.
-
-        Returns
-        -------
-        diff_kernel:
-            The difference kernel, or `None` if there is no model PSF.
-
-        Raises
-        ------
-        AttributeError
-            Raised if the difference kernel is not an `ImagePsf`.
-        """
-        warnings.warn(
-            f"`Observation.{name}` is deprecated and will be removed after "
-            f"v31.0. Use `{replacement}` instead.",
-            FutureWarning,
-            stacklevel=3,
-        )
-        if self.diff_kernel is not None and not isinstance(self.diff_kernel, ImagePsf):
-            raise AttributeError(f"`Observation.{name}` is only defined for an `ImagePsf`.")
-        return self.diff_kernel
-
     @property
+    @deprecated(
+        reason="Use `Observation.psf` instead. Will be removed after v31.0.",
+        version="v31.0",
+        category=FutureWarning,
+    )
     def psfs(self) -> np.ndarray:
         """Deprecated alias for the ``psf.data`` array of an `ImagePsf`."""
-        warnings.warn(
-            "`Observation.psfs` is deprecated and will be removed after v31.0. "
-            "Use `Observation.psf` instead.",
-            FutureWarning,
-            stacklevel=2,
-        )
         if not isinstance(self.psf, ImagePsf):
             raise AttributeError("`Observation.psfs` is only defined for an `ImagePsf`.")
         return self.psf.data
 
     @property
+    @deprecated(
+        reason="Use `Observation.diff_kernel.grad` to back-propagate a gradient. "
+        "Will be removed after v31.0.",
+        version="v31.0",
+        category=FutureWarning,
+    )
     def grad_kernel(self) -> Fourier | None:
         """Deprecated kernel used to back-propagate a gradient."""
-        kernel = self._legacy_diff_kernel("grad_kernel", "Observation.diff_kernel.grad")
-        return None if kernel is None else kernel.adjoint.fourier
+        kernel = self.diff_kernel
+        if kernel is None:
+            return None
+        if not isinstance(kernel, ImagePsf):
+            raise AttributeError("`Observation.grad_kernel` is only defined for an `ImagePsf`.")
+        return kernel.adjoint.fourier
 
     @property
+    @deprecated(
+        reason="Use `Observation.diff_kernel.bounds` instead. Will be removed after v31.0.",
+        version="v31.0",
+        category=FutureWarning,
+    )
     def convolution_bounds(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Deprecated bounds of the difference kernel in real space."""
-        kernel = self._legacy_diff_kernel("convolution_bounds", "Observation.diff_kernel.bounds")
+        kernel = self.diff_kernel
         if kernel is None:
             raise AttributeError("`Observation.convolution_bounds` requires a model PSF.")
+        if not isinstance(kernel, ImagePsf):
+            raise AttributeError("`Observation.convolution_bounds` is only defined for an `ImagePsf`.")
         return kernel.bounds
 
     @staticmethod
