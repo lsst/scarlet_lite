@@ -4,6 +4,13 @@
 Unreleased
 =================
 
+PSF classes
+-----------
+- A ``Psf`` abstract base class was added, with an ``ImagePsf`` implementation for a PSF that is the same image everywhere. A ``Psf`` implements ``match``, ``convolve`` and ``grad``, so a subclass can supply a PSF that varies across the image (for example ``ScarletStitchedPsf`` in ``lsst.meas.extensions.scarlet``, which has one PSF for each cell of a cell-based coadd).
+- ``Observation`` holds ``psf`` and ``model_psf`` as ``Psf`` objects and delegates convolution to them. ``Observation.diff_kernel`` is a ``Psf``, not a ``Fourier``.
+- Passing an array as ``psf`` or ``model_psf`` to ``Observation`` or ``Observation.empty`` is deprecated, as is the ``psfs`` argument (use ``psf``). ``Observation.psfs``, ``Observation.grad_kernel`` and ``Observation.convolution_bounds`` are also deprecated. All of these emit a ``FutureWarning`` and will be removed after v31.0.
+- ``ScarletBlendData`` has optional ``psf`` and ``model_psf`` attributes, written when ``Blend.to_data`` is called with ``persist_psf=True``. PSFs are persisted through the ``PsfBaseData`` registry in ``lsst.scarlet.lite.io``, where ``ImagePsfData`` is registered for ``ImagePsf`` and a ``Psf`` subclass registers its own data class. The blend schema version is ``1.1.0``; blends written with schema ``1.0.0`` are migrated when they are read.
+
 Bug Fixes
 ---------
 - ``get_footprints`` (and the higher-level ``detect_footprints``) now keeps a footprint whose tight bounding box exactly equals ``min_area``. The C++ pre-filter previously used strict ``>``, so a footprint occupying every pixel of, e.g., a 2x2 box with ``min_area=4`` was rejected before the documented ``>=`` check on the actual pixel count was reached. Users who tuned ``min_area`` against the previous behavior may now see additional, slightly smaller footprints that just meet the threshold; raise ``min_area`` by one to recover the old cut.
