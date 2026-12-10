@@ -21,6 +21,7 @@
 
 import json
 import os
+import warnings
 
 import numpy as np
 from lsst.scarlet.lite import Blend, Box, Image, ImagePsf, Observation, io
@@ -80,7 +81,7 @@ class TestIo(ScarletTestCase):
         self.assertIsNotNone(metadata)
         # Convert the model data into scarlet models
         loaded_blend = model_data.blends[1].minimal_data_to_blend(
-            model_psf=metadata["model_psf"],  # type: ignore
+            model_psf=ImagePsf(metadata["model_psf"]),  # type: ignore
             dtype=blend.observation.dtype,
         )
 
@@ -132,9 +133,12 @@ class TestIo(ScarletTestCase):
         model_data = io.ScarletModelData.parse_obj(model_dict)
         # Convert the model data into scarlet models
         loaded_blend = model_data.blends[1].minimal_data_to_blend(
-            model_psf=model_data.metadata["model_psf"],  # type: ignore
+            model_psf=ImagePsf(model_data.metadata["model_psf"]),  # type: ignore
             bands=model_data.metadata["bands"],  # type: ignore
-            psf=model_data.metadata["psf"],  # type: ignore
+            psf=ImagePsf(
+                model_data.metadata["psf"],  # type: ignore
+                bands=tuple(model_data.metadata["bands"]),  # type: ignore
+            ),
             dtype=blend.observation.dtype,
         )
 
@@ -194,11 +198,10 @@ class TestIo(ScarletTestCase):
             PsfBaseData.from_dict({"psf_type": "does-not-exist"})
 
     def test_minimal_data_to_blend_ndarray_psf_warns(self):
-        """Passing an ndarray PSF argument logs a deprecation warning (one
-        per argument). A `Psf` argument, or an ndarray read from legacy
+        """Passing an ndarray PSF argument emits a `FutureWarning` (one per
+        argument). A `Psf` argument, or an ndarray read from legacy
         metadata, does not.
         """
-        logger_name = "lsst.scarlet.lite.io.blend"
         bands = tuple(str(b) for b in self.observation.bands)
 
         # A blend whose metadata holds raw-array PSFs, as a legacy file would
@@ -212,23 +215,26 @@ class TestIo(ScarletTestCase):
         legacy_blend_data = legacy_blend.to_data()
 
         # Passing ndarray arguments warns once for each.
-        with self.assertLogs(logger_name, level="WARNING") as cm:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
             legacy_blend_data.minimal_data_to_blend(
                 model_psf=self.observation.model_psf.data,
                 psf=self.observation.psf.data,
                 dtype=self.observation.dtype,
             )
-        self.assertEqual(len(cm.records), 2)
-        messages = "\n".join(cm.output)
-        self.assertIn("Passing model_psf as a raw ndarray", messages)
-        self.assertIn("Passing psf as a raw ndarray", messages)
+        messages = [str(w.message) for w in caught if issubclass(w.category, FutureWarning)]
+        self.assertEqual(len(messages), 2)
+        self.assertIn("Passing an ndarray as `model_psf`", messages[0])
+        self.assertIn("Passing an ndarray as `psf`", messages[1])
 
         # PSFs read from legacy ndarray metadata do not warn.
-        with self.assertNoLogs(logger_name, level="WARNING"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
             legacy_blend_data.minimal_data_to_blend(dtype=self.observation.dtype)
 
         # A `Psf` argument does not warn either.
-        with self.assertNoLogs(logger_name, level="WARNING"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
             legacy_blend_data.minimal_data_to_blend(
                 model_psf=self.observation.model_psf,
                 psf=self.observation.psf,
@@ -333,7 +339,7 @@ class TestIo(ScarletTestCase):
 
         # Convert the model data into scarlet models
         loaded_blend = model_data.blends[1].minimal_data_to_blend(
-            model_psf=metadata["model_psf"],  # type: ignore
+            model_psf=ImagePsf(metadata["model_psf"]),  # type: ignore
             dtype=blend.observation.dtype,
         )
 

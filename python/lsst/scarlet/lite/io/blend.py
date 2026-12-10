@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import warnings
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Any
@@ -180,14 +181,20 @@ class ScarletBlendData(ScarletBlendBaseData):
         # An array read from the metadata of a legacy blend is supported
         # without a warning.
         if isinstance(model_psf, np.ndarray):
-            logger.warning(
-                "Passing model_psf as a raw ndarray to `minimal_data_to_blend` is "
-                "deprecated and will be unsupported after v31.0"
+            warnings.warn(
+                "Passing an ndarray as `model_psf` to `minimal_data_to_blend` is "
+                "deprecated and will be unsupported after v31.0. Wrap it in an "
+                "`ImagePsf` instead.",
+                FutureWarning,
+                stacklevel=2,
             )
         if isinstance(psf, np.ndarray):
-            logger.warning(
-                "Passing psf as a raw ndarray to `minimal_data_to_blend` is "
-                "deprecated and will be unsupported after v31.0"
+            warnings.warn(
+                "Passing an ndarray as `psf` to `minimal_data_to_blend` is "
+                "deprecated and will be unsupported after v31.0. Wrap it in an "
+                "`ImagePsf` instead.",
+                FutureWarning,
+                stacklevel=2,
             )
 
         # Use the argument, then the blend attribute, then legacy metadata.
