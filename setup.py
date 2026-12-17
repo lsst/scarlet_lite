@@ -68,9 +68,24 @@ class GetEigenInclude(object):
 # Find the source code -- we can combine it into a single module
 pybind_src = sorted(glob.glob("python/lsst/scarlet/lite/*.cc"))
 
+# The Eigen headers in peigen have an error in a template that is never
+# instantiated, which GCC 15 and later reject unless this is disabled.
+# Compilers that do not know the option ignore it.
+compile_args = ["-Wno-template-body"]
+
 ext_modules = [
-    Pybind11Extension("lsst.scarlet.lite.detect_pybind11", pybind_src, include_dirs=[GetEigenInclude()]),
-    Pybind11Extension("lsst.scarlet.lite.operators_pybind11", pybind_src, include_dirs=[GetEigenInclude()]),
+    Pybind11Extension(
+        "lsst.scarlet.lite.detect_pybind11",
+        pybind_src,
+        include_dirs=[GetEigenInclude()],
+        extra_compile_args=compile_args,
+    ),
+    Pybind11Extension(
+        "lsst.scarlet.lite.operators_pybind11",
+        pybind_src,
+        include_dirs=[GetEigenInclude()],
+        extra_compile_args=compile_args,
+    ),
 ]
 
 setup(

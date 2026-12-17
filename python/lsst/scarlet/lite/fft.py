@@ -200,6 +200,7 @@ def get_fft_shape(
         )
         raise ValueError(msg)
     # Set the combined shape based on the total dimensions
+    shape: np.ndarray
     if axes is None:
         if use_max:
             shape = np.max([shape1, shape2], axis=0)
@@ -214,10 +215,8 @@ def get_fft_shape(
             if use_max:
                 shape[n] = np.max([shape1[ax], shape2[ax]])
 
-    shape += padding
     # Use the next fastest shape in each dimension
-    shape = [fftpack.next_fast_len(s) for s in shape]
-    return tuple(shape)
+    return tuple(fftpack.next_fast_len(s) for s in shape + padding)
 
 
 class Fourier:

@@ -703,4 +703,6 @@ def relative_step(
     axis: int | Sequence[int] | None = None,
 ):
     """Step size set at `factor` times the mean of `X` in direction `axis`"""
+    if axis is not None and not isinstance(axis, int):
+        axis = tuple(axis)
     return np.maximum(minimum, factor * x.mean(axis=axis))

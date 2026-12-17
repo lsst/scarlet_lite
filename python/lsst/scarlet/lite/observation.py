@@ -23,17 +23,39 @@ from __future__ import annotations
 
 __all__ = ["Observation", "convolve"]
 
+import warnings
 from copy import deepcopy
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import numpy as np
 import numpy.typing as npt
+from deprecated.sphinx import deprecated  # type: ignore
 
 from .bbox import Box
-from .fft import Fourier, _pad, centered
-from .fft import convolve as fft_convolve
-from .fft import match_kernel
+from .fft import Fourier
 from .image import Image
+from .psf import ImagePsf, Psf
+
+
+class _Required:
+    """Sentinel default for a required argument of `Observation.empty`.
+
+    ``psf`` needs a default while the deprecated ``psfs`` alias can be
+    passed in its place, which forces a default on every argument after it.
+    `Observation.empty` raises if any of them is left as ``_REQUIRED``.
+
+    Remove this after v31.0, when ``psfs`` is removed and the arguments can
+    be required in the signature.
+    """
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "<required>"
+
+
+# Typed as Any so that it is a valid default for any parameter type.
+_REQUIRED: Final[Any] = _Required()
 
 
 def get_filter_coords(filter_values: np.ndarray, center: tuple[int, int] | None = None) -> np.ndarray:
@@ -73,7 +95,7 @@ def get_filter_coords(filter_values: np.ndarray, center: tuple[int, int] | None 
     return coords
 
 
-def get_filter_bounds(coords: np.ndarray) -> tuple[int, int, int, int]:
+def get_filter_bounds(coords: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Get the slices in x and y to apply a filter
 
     Parameters
@@ -97,7 +119,9 @@ def get_filter_bounds(coords: np.ndarray) -> tuple[int, int, int, int]:
     return y_start, y_end, x_start, x_end
 
 
-def convolve(image: np.ndarray, psf: np.ndarray, bounds: tuple[int, int, int, int]):
+def convolve(
+    image: np.ndarray, psf: np.ndarray, bounds: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+):
     """Convolve an image with a PSF in real space
 
     Parameters
@@ -190,16 +214,17 @@ class Observation:
     weights:
         (bands, y, x) array of weights to use when calculate the
         likelihood of each pixel.
-    psfs:
-        (bands, y, x) array of the PSF image in each band.
+    psf:
+        The observed PSF. Passing a ``(bands, y, x)`` array is deprecated.
     model_psf:
-        (bands, y, x) array of the model PSF image in each band.
+        The model PSF. Passing a ``(1, y, x)`` array is deprecated.
         If `model_psf` is `None` then convolution is performed,
         which should only be done when the observation is a
         PSF matched coadd, and the scarlet model has the same PSF.
     noise_rms:
         Per-band average noise RMS. If `noise_rms` is `None` then the mean
-        of the sqrt of the variance is used.
+        of the sqrt of the variance is used, without the pixels that have
+        a non-finite or negative variance.
     bbox:
         The bounding box containing the model. If `bbox` is `None` then
         a `Box` is created that is the shape of `images` with an origin
@@ -208,6 +233,8 @@ class Observation:
         Padding to use when performing an FFT convolution.
     convolution_mode:
         The method of convolution. This should be either "fft" or "real".
+    psfs:
+        Deprecated alias for ``psf``. Will be removed after v31.0.
     """
 
     def __init__(
@@ -215,13 +242,15 @@ class Observation:
         images: np.ndarray | Image,
         variance: np.ndarray | Image,
         weights: np.ndarray | Image,
-        psfs: np.ndarray,
-        model_psf: np.ndarray | None = None,
+        psf: np.ndarray | Psf | None = None,
+        model_psf: np.ndarray | Psf | None = None,
         noise_rms: np.ndarray | None = None,
         bbox: Box | None = None,
         bands: tuple | None = None,
         padding: int = 3,
         convolution_mode: str = "fft",
+        *,
+        psfs: np.ndarray | None = None,
     ):
         # Convert the images to a multi-band `Image` and use the resulting
         # bbox and bands.
@@ -231,10 +260,33 @@ class Observation:
         self.images = images
         self.variance = _set_image_like(variance, bands, bbox)
         self.weights = _set_image_like(weights, bands, bbox)
-        # make sure that the images and psfs have the same dtype
-        if psfs.dtype != images.dtype:
-            psfs = psfs.astype(images.dtype)
-        self.psfs = psfs
+        self.padding = padding
+
+        if psfs is not None:
+            if psf is not None:
+                raise ValueError("Provide only one of `psf` or the deprecated `psfs`.")
+            warnings.warn(
+                "The `psfs` argument is deprecated in favor of `psf` and will "
+                "be removed after v31.0. Pass a `Psf` as `psf` instead.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            psf = ImagePsf(psfs, bands=bands if bands is not None else (), padding=padding)
+        elif psf is not None and not isinstance(psf, Psf):
+            warnings.warn(
+                "Passing an ndarray as `psf` is deprecated and will be "
+                "unsupported after v31.0. Wrap it in an `ImagePsf` instead.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            psf = ImagePsf(psf, bands=bands if bands is not None else (), padding=padding)
+        if psf is None:
+            raise ValueError("`psf` is required.")
+
+        # Make sure that the images and PSF have the same dtype.
+        self.psf = psf
+        if self.psf.dtype != images.dtype:
+            self.psf = self.psf.astype(images.dtype)
 
         if convolution_mode not in [
             "fft",
@@ -243,26 +295,32 @@ class Observation:
             raise ValueError("convolution_mode must be either 'fft' or 'real'")
         self.mode = convolution_mode
         if noise_rms is None:
-            noise_rms = np.array([np.mean(np.sqrt(v[np.isfinite(v)])) for v in self.variance.data])
+            # A negative variance has no square root, and a single NaN
+            # would make the mean of the band NaN.
+            noise_rms = np.array([np.mean(np.sqrt(v[np.isfinite(v) & (v >= 0)])) for v in self.variance.data])
         self.noise_rms = noise_rms
 
         # Create a difference kernel to convolve the model to the PSF
-        # in each band
-        self.model_psf = model_psf
-        self.padding = padding
+        # in each band.
+        self.model_psf: Psf | None
+        self.diff_kernel: Psf | None
         if model_psf is not None:
-            if model_psf.dtype != images.dtype:
-                self.model_psf = model_psf.astype(images.dtype)
-            self.diff_kernel: Fourier | None = cast(Fourier, match_kernel(psfs, model_psf, padding=padding))
-            # The gradient of a convolution is another convolution,
-            # but with the flipped and transposed kernel.
-            diff_img = self.diff_kernel.image
-            self.grad_kernel: Fourier | None = Fourier(diff_img[:, ::-1, ::-1])
+            if not isinstance(model_psf, Psf):
+                warnings.warn(
+                    "Passing an ndarray as `model_psf` is deprecated and will "
+                    "be unsupported after v31.0. Wrap it in an `ImagePsf` "
+                    "instead.",
+                    FutureWarning,
+                    stacklevel=2,
+                )
+                model_psf = ImagePsf(model_psf, bands=(), padding=padding)
+            self.model_psf = model_psf
+            if self.model_psf.dtype != images.dtype:
+                self.model_psf = self.model_psf.astype(images.dtype)
+            self.diff_kernel = self.psf.match(self.model_psf, padding=padding)
         else:
+            self.model_psf = None
             self.diff_kernel = None
-            self.grad_kernel = None
-
-        self._convolution_bounds: tuple[int, int, int, int] | None = None
 
     @property
     def bands(self) -> tuple:
@@ -299,7 +357,7 @@ class Observation:
             Whether to cache the FFT of the kernel at this image's shape.
             Defaults to ``False`` because most call sites convolve
             many different shapes (per-source / per-component) and would
-            grow `diff_kernel._fft` unboundedly. Pass ``cache=True``
+            grow the kernel's FFT cache unboundedly. Pass ``cache=True``
             for repeated full-blend convolutions (e.g. inside the fit
             loop), where the same shape recurs every iteration.
             Ignored for ``mode == "real"``.
@@ -309,44 +367,14 @@ class Observation:
         result:
             The convolved image.
         """
-        if grad:
-            kernel = self.grad_kernel
-        else:
-            kernel = self.diff_kernel
-
-        if kernel is None:
+        if self.diff_kernel is None:
             return image
 
         if mode is None:
             mode = self.mode
-        if mode == "fft":
-            result = fft_convolve(
-                Fourier(image.data),
-                kernel,
-                axes=(1, 2),
-                return_fourier=False,
-                cache=cache,
-            )
-        elif mode == "real":
-            dy = image.shape[1] - kernel.image.shape[1]
-            dx = image.shape[2] - kernel.image.shape[2]
-            if dy < 0 or dx < 0:
-                # The image needs to be padded because it is smaller than
-                # the psf kernel
-                _image = image.data
-                newshape = list(_image.shape)
-                if dy < 0:
-                    newshape[1] += kernel.image.shape[1] - image.shape[1]
-                if dx < 0:
-                    newshape[2] += kernel.image.shape[2] - image.shape[2]
-                _image = _pad(_image, newshape)
-                result = convolve(_image, kernel.image, self.convolution_bounds)
-                result = centered(result, image.data.shape)  # type: ignore
-            else:
-                result = convolve(image.data, kernel.image, self.convolution_bounds)
-        else:
-            raise ValueError(f"mode must be either 'fft' or 'real', got {mode}")
-        return Image(cast(np.ndarray, result), bands=image.bands, yx0=image.yx0)
+        if grad:
+            return self.diff_kernel.grad(image, mode=mode, cache=cache)
+        return self.diff_kernel.convolve(image, mode=mode, cache=cache)
 
     def log_likelihood(self, model: Image) -> float:
         """Calculate the log likelihood of the given model
@@ -410,17 +438,17 @@ class Observation:
         new_bands = new_image.bands
         if bands != new_bands:
             band_indices = self.images.spectral_indices(new_bands)
-            psfs = self.psfs[band_indices,]
+            psf = self.psf[new_bands]
             noise_rms = self.noise_rms[band_indices,]
         else:
-            psfs = self.psfs
+            psf = self.psf
             noise_rms = self.noise_rms
 
         return Observation(
             images=new_image,
             variance=new_variance,
             weights=new_weights,
-            psfs=psfs,
+            psf=psf,
             model_psf=self.model_psf,
             noise_rms=noise_rms,
             bbox=new_image.bbox,
@@ -441,7 +469,7 @@ class Observation:
             images=self.images,
             variance=self.variance,
             weights=self.weights,
-            psfs=self.psfs,
+            psf=self.psf,
             model_psf=self.model_psf,
             noise_rms=self.noise_rms,
             bands=self.bands,
@@ -475,7 +503,7 @@ class Observation:
             images=deepcopy(self.images, memo),
             variance=deepcopy(self.variance, memo),
             weights=deepcopy(self.weights, memo),
-            psfs=deepcopy(self.psfs, memo),
+            psf=deepcopy(self.psf, memo),
             model_psf=deepcopy(self.model_psf, memo),
             noise_rms=deepcopy(self.noise_rms, memo),
             bands=deepcopy(self.bands, memo),
@@ -518,24 +546,132 @@ class Observation:
         return self.images.dtype
 
     @property
-    def convolution_bounds(self) -> tuple[int, int, int, int]:
-        """Build the slices needed for convolution in real space"""
-        if self._convolution_bounds is None:
-            coords = get_filter_coords(cast(Fourier, self.diff_kernel).image[0])
-            self._convolution_bounds = get_filter_bounds(coords.reshape(-1, 2))
-        return self._convolution_bounds
+    @deprecated(
+        reason="Use `Observation.psf` instead. Will be removed after v31.0.",
+        version="v31.0",
+        category=FutureWarning,
+    )
+    def psfs(self) -> np.ndarray:
+        """Deprecated alias for the ``psf.data`` array of an `ImagePsf`."""
+        if not isinstance(self.psf, ImagePsf):
+            raise AttributeError("`Observation.psfs` is only defined for an `ImagePsf`.")
+        return self.psf.data
+
+    @property
+    @deprecated(
+        reason="Use `Observation.diff_kernel.grad` to back-propagate a gradient. "
+        "Will be removed after v31.0.",
+        version="v31.0",
+        category=FutureWarning,
+    )
+    def grad_kernel(self) -> Fourier | None:
+        """Deprecated kernel used to back-propagate a gradient."""
+        kernel = self.diff_kernel
+        if kernel is None:
+            return None
+        if not isinstance(kernel, ImagePsf):
+            raise AttributeError("`Observation.grad_kernel` is only defined for an `ImagePsf`.")
+        return kernel.adjoint.fourier
+
+    @property
+    @deprecated(
+        reason="Use `Observation.diff_kernel.bounds` instead. Will be removed after v31.0.",
+        version="v31.0",
+        category=FutureWarning,
+    )
+    def convolution_bounds(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Deprecated bounds of the difference kernel in real space."""
+        kernel = self.diff_kernel
+        if kernel is None:
+            raise AttributeError("`Observation.convolution_bounds` requires a model PSF.")
+        if not isinstance(kernel, ImagePsf):
+            raise AttributeError("`Observation.convolution_bounds` is only defined for an `ImagePsf`.")
+        return kernel.bounds
 
     @staticmethod
     def empty(
-        bands: tuple[Any], psfs: np.ndarray, model_psf: np.ndarray, bbox: Box, dtype: npt.DTypeLike
+        bands: tuple[Any],
+        psf: np.ndarray | Psf = _REQUIRED,
+        model_psf: np.ndarray | Psf = _REQUIRED,
+        bbox: Box = _REQUIRED,
+        dtype: npt.DTypeLike = _REQUIRED,
+        *,
+        psfs: np.ndarray | None = None,
     ) -> Observation:
-        dummy_image = np.zeros((len(bands),) + bbox.shape, dtype=dtype)
+        """Create an observation with no image data.
 
+        Parameters
+        ----------
+        bands:
+            The bands of the observation.
+        psf:
+            The observed PSF. Passing a ``(bands, y, x)`` array is deprecated.
+        model_psf:
+            The model PSF. Passing a ``(1, y, x)`` array is deprecated.
+        bbox:
+            The bounding box of the observation.
+        dtype:
+            The dtype of the images.
+        psfs:
+            Deprecated alias for ``psf``. Will be removed after v31.0.
+
+        Returns
+        -------
+        result:
+            An `Observation` whose images, variance and weights are all zero.
+
+        Raises
+        ------
+        TypeError
+            Raised if ``psf``, ``model_psf``, ``bbox`` or ``dtype`` is missing.
+        ValueError
+            Raised if both ``psf`` and ``psfs`` are given.
+        """
+        # Everything before ``dummy_image`` supports the deprecated ``psfs``
+        # alias and array PSFs, and can be removed with them after v31.0.
+        if psfs is not None:
+            if psf is not _REQUIRED:
+                raise ValueError("Provide only one of `psf` or the deprecated `psfs`.")
+            warnings.warn(
+                "The `psfs` argument is deprecated in favor of `psf` and will be "
+                "removed after v31.0. Pass a `Psf` as `psf` instead.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            psf = psfs
+
+        missing = [
+            name
+            for name, value in (("psf", psf), ("model_psf", model_psf), ("bbox", bbox), ("dtype", dtype))
+            if value is _REQUIRED
+        ]
+        if missing:
+            raise TypeError(f"empty() missing required argument(s): {', '.join(map(repr, missing))}")
+
+        if not isinstance(psf, Psf):
+            warnings.warn(
+                "Passing an ndarray as `psf` is deprecated and will be unsupported "
+                "after v31.0. Wrap it in an `ImagePsf` instead.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            psf = ImagePsf(psf, bands=bands, padding=3)
+
+        if not isinstance(model_psf, Psf):
+            warnings.warn(
+                "Passing an ndarray as `model_psf` is deprecated and will be "
+                "unsupported after v31.0. Wrap it in an `ImagePsf` instead.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            model_psf = ImagePsf(model_psf, bands=(), padding=3)
+
+        dummy_image = np.zeros((len(bands),) + bbox.shape, dtype=dtype)
         return Observation(
             images=dummy_image,
             variance=dummy_image,
             weights=dummy_image,
-            psfs=psfs,
+            psf=psf,
             model_psf=model_psf,
             noise_rms=np.zeros((len(bands),), dtype=dtype),
             bbox=bbox,
