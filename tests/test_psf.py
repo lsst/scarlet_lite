@@ -79,6 +79,16 @@ class TestImagePsf(ScarletTestCase):
         assert_array_equal(sub.data[0], self.psf_data[2])
         assert_array_equal(sub.data[1], self.psf_data[0])
 
+    def test_getitem_none(self):
+        """``model_psf[None]`` is a deprecated no-op for a bandless PSF."""
+        model_psf = ImagePsf(self.model_psf_data)
+        with self.assertWarnsRegex(FutureWarning, "Indexing an `ImagePsf` with `None`"):
+            result = model_psf[None]
+        self.assertIs(result, model_psf)
+
+        with self.assertRaises(ValueError):
+            ImagePsf(self.psf_data, bands=self.bands)[None]
+
     def test_match(self):
         """``match`` must reproduce ``fft.match_kernel``."""
         diff = self.psf.match(self.model_psf)

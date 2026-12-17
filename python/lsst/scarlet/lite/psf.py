@@ -23,6 +23,7 @@ from __future__ import annotations
 
 __all__ = ["Psf", "ImagePsf"]
 
+import warnings
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, cast
 
@@ -285,12 +286,23 @@ class ImagePsf(Psf):
         ----------
         bands:
             A band, or tuple of bands, to select from this PSF.
+            Passing `None` to a PSF without bands is deprecated.
 
         Returns
         -------
         result:
             A new `ImagePsf` containing only the requested bands, in order.
         """
+        if bands is None and len(self._bands) == 0:
+            # Legacy code adds the band axis to a 2D model PSF array with
+            # ``model_psf[None]``. An ImagePsf already has that axis.
+            warnings.warn(
+                "Indexing an `ImagePsf` with `None` is deprecated and will be "
+                "unsupported after v31.0. Use the `ImagePsf` without an index instead.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            return self
         if not isinstance(bands, tuple):
             bands = (bands,)
         indices = tuple(self._bands.index(b) for b in bands)
