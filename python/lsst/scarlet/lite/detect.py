@@ -22,7 +22,8 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+import sys
+from dataclasses import dataclass, replace
 from math import comb, log
 from typing import Sequence
 
@@ -30,7 +31,7 @@ import numpy as np
 from deprecated.sphinx import deprecated  # type: ignore
 from lsst.scarlet.lite.detect_pybind11 import Footprint, Peak, get_footprints  # type: ignore
 from scipy import special
-from scipy.ndimage import binary_dilation, convolve1d, label
+from scipy.ndimage import binary_dilation, convolve1d, distance_transform_edt, find_objects, label
 from scipy.sparse import csr_array
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
@@ -374,14 +375,14 @@ def detect_footprints(
         detection[~mask] = 0
     # Detect peaks on the detection image
     footprints = get_footprints(
-        detection,
-        min_separation,
-        min_area,
-        peak_thresh,
-        footprint_thresh,
-        find_peaks,
-        origin[0],
-        origin[1],
+        image=detection,
+        min_separation=min_separation,
+        min_area=min_area,
+        peak_thresh=peak_thresh,
+        footprint_thresh=footprint_thresh,
+        find_peaks=find_peaks,
+        y0=origin[0],
+        x0=origin[1],
     )
 
     return footprints
@@ -389,7 +390,7 @@ def detect_footprints(
 
 # Record type for a peak candidate: one local maximum in one plane
 # (band, template) of the significance map that survived the plane's
-# contrast-limited watershed.
+# test for a saddle of at least a factor `kappa` below the peak.
 CANDIDATE_DTYPE = np.dtype(
     [
         ("y", int),
@@ -453,6 +454,7 @@ DETECTION_DTYPE = np.dtype(
         ("err_x", float),
         ("structure_peaks", int),
         ("structure_id", int),
+        ("saturated", bool),
     ]
 )
 
@@ -1024,7 +1026,7 @@ def _chi2_to_sigma(chi2: np.ndarray | float, n_bands: int) -> np.ndarray:
     For an unclipped chi-squared coadd with ``n_bands`` degrees of freedom,
     ``scipy.stats.chi2.sf(chi2, n)`` gives the probability that a pure-noise
     pixel exceeds ``chi2``. However, ``_build_significance_map`` clips each
-    band's coefficients at zero before squaring to supress false detections
+    band's coefficients at zero before squaring to suppress false detections
     from negative structure (wavelet sidelobes, oversubtracted sky, etc).
     This changes the noise distribution: each standardized coeffficent is in
     a Gaussian with mean 0 and unit variance, so in any band a noise pixel is
@@ -1289,8 +1291,8 @@ def _find_peak_candidates(
     return np.array(candidates, dtype=CANDIDATE_DTYPE), footprint_mask
 
 
-def _plane_flags(candidates: np.ndarray, n_bands: int) -> np.ndarray:
-    """One bit per plane ``(band, template)`` for each candidate.
+def _get_plane_flags(candidates: np.ndarray, n_bands: int) -> np.ndarray:
+    """Use one bit per plane ``(band, template)`` for each candidate.
 
     Parameters
     ----------
@@ -1341,6 +1343,7 @@ def _collapse_positions(candidates: np.ndarray, n_bands: int) -> np.ndarray:
     ``np.ufunc.at`` and one lexsort rather than a loop over positions, so
     the cost is linear in the number of candidates.
     """
+    # Group candidates and collapse them  by their unique positions
     yx = np.column_stack([candidates["y"], candidates["x"]])
     unique_yx, inverse, counts = np.unique(yx, axis=0, return_inverse=True, return_counts=True)
     inverse = np.asarray(inverse).ravel()
@@ -1353,6 +1356,7 @@ def _collapse_positions(candidates: np.ndarray, n_bands: int) -> np.ndarray:
     positions["n_candidates"] = counts
     positions["peak"] = -1
 
+    # Fill the bit flags for each position, one bit per band and template.
     band_flags = np.zeros(n, dtype=np.int64)
     np.bitwise_or.at(band_flags, inverse, np.left_shift(np.int64(1), candidates["band"].astype(np.int64)))
     template_flags = np.zeros(n, dtype=np.int64)
@@ -1360,11 +1364,12 @@ def _collapse_positions(candidates: np.ndarray, n_bands: int) -> np.ndarray:
         template_flags, inverse, np.left_shift(np.int64(1), candidates["template"].astype(np.int64))
     )
     plane_flags = np.zeros(n, dtype=np.int64)
-    np.bitwise_or.at(plane_flags, inverse, _plane_flags(candidates, n_bands))
+    np.bitwise_or.at(plane_flags, inverse, _get_plane_flags(candidates, n_bands))
     positions["band_flags"] = band_flags
     positions["template_flags"] = template_flags
     positions["plane_flags"] = plane_flags
 
+    # Fill the brightest candidate's template and peak_sigma for each position.
     template = np.full(n, np.iinfo(int).max, dtype=int)
     np.minimum.at(template, inverse, candidates["template"])
     positions["template"] = template
@@ -1450,9 +1455,10 @@ def _build_pairs(positions: np.ndarray, link_radius: np.ndarray, radius_rule: st
     Notes
     -----
     Two positions are linked if they are within the link radius and share no
-    plane (template and band). Positions that were both peaks in one
-    plane were separated by that plane's contrast-limited watershed,
-    so they are distinct sources however close they are.
+    plane (template and band). Two peaks in one plane each rise at least
+    ``kappa`` sigma above the saddle between them (see
+    ``_find_peak_candidates``), so they are distinct sources however close
+    they are.
     """
     if len(positions) < 2:
         return np.zeros(0, dtype=PAIR_DTYPE)
@@ -1546,6 +1552,9 @@ def _greedy_cover(adjacency: list[list[int]], order: list[int]) -> list[int]:
     clique = [-1] * len(adjacency)
     sizes: list[int] = []
     for v in order:
+        # Every eligible clique is the clique of a neighbor that is already
+        # assigned, so it indexes ``sizes``. The first node has no assigned
+        # neighbor and opens clique 0.
         eligible = _full_cliques(adjacency[v], clique, sizes)
         if eligible:
             clique[v] = eligible[0]
@@ -1560,7 +1569,7 @@ def _search_covers(
     adjacency: list[list[int]],
     order: list[int],
     max_cliques: int,
-    max_visits: float,
+    max_visits: int,
     max_covers: int,
 ) -> tuple[list[list[int]], int, bool]:
     """Search for covers of a graph by at most ``k`` cliques.
@@ -1680,6 +1689,11 @@ def _cover_component(
     Finding the true clique cover is an NP-hard problem, so this function uses
     a combination of greedy heuristics and exact search within a limited search
     cap to find a minimum cover for small components.
+
+    Many of the functions called iterate over lists, as there are typically
+    only 2 or 3 members of a clique, and rarely more than 5, even in a
+    a crowded field and they require sequential updates that can not be
+    vectorized.
     """
     n = len(adjacency)
     order = sorted(range(n), key=lambda v: (len(adjacency[v]), v))
@@ -1715,7 +1729,7 @@ def _cover_component(
     n_min_covers = -1
     if count_covers and n <= COUNT_COVERS_MAX_NODES and not cap_hit:
 
-        covers, _, _ = _search_covers(adjacency, order, max_cliques, np.inf, COUNT_COVERS_MAX)
+        covers, _, _ = _search_covers(adjacency, order, max_cliques, sys.maxsize, COUNT_COVERS_MAX)
         n_min_covers = len(covers)
     stats: dict[str, int | bool] = {
         "lower_bound": lower,
@@ -2007,9 +2021,10 @@ def _unambiguous_members(positions: np.ndarray, n_peaks: int) -> tuple[np.ndarra
 
     Returns
     -------
-    use :
+    is_representative :
         `True` for the unambiguous positions, and for every position of a
-        peak that has none.
+        peak that has no unambiguous position. That only happens when the
+        search for a minimum cover was capped (see ``_cover_component``).
     fallback :
         `True` for each peak that has no unambiguous position.
     """
@@ -2023,7 +2038,7 @@ def _unambiguous_members(positions: np.ndarray, n_peaks: int) -> tuple[np.ndarra
 def _locate_peaks(
     positions: np.ndarray,
     candidates: np.ndarray,
-    use: np.ndarray,
+    is_representative: np.ndarray,
     n_peaks: int,
     psf_fwhm: np.ndarray,
 ) -> np.ndarray:
@@ -2035,9 +2050,10 @@ def _locate_peaks(
         The positions with ``peak`` filled.
     candidates :
         The candidates with ``position`` filled.
-    use :
-        The positions a peak may be located at, from
-        ``_unambiguous_members``.
+    is_representative :
+        Boolean mask with one entry per position, `True` where the position
+        represents its peak and may be chosen as its location (see
+        ``_unambiguous_members``).
     n_peaks :
         The number of peaks.
     psf_fwhm :
@@ -2059,10 +2075,10 @@ def _locate_peaks(
     position_of = candidates["position"]
     # Work at the candidate level so a position detected in several planes
     # pulls the median toward itself once per plane.
-    in_use = use[position_of]
-    candidate_peak = positions["peak"][position_of[in_use]]
-    median_y = _clique_median(candidates["y"][in_use], candidate_peak, n_peaks)
-    median_x = _clique_median(candidates["x"][in_use], candidate_peak, n_peaks)
+    keep = is_representative[position_of]
+    candidate_peak = positions["peak"][position_of[keep]]
+    median_y = _clique_median(candidates["y"][keep], candidate_peak, n_peaks)
+    median_x = _clique_median(candidates["x"][keep], candidate_peak, n_peaks)
 
     # A position's template is the first of its candidates, so this selects
     # the candidates in that template.
@@ -2075,7 +2091,7 @@ def _locate_peaks(
     finest_fwhm = np.full(len(positions), np.inf)
     np.minimum.at(finest_fwhm, position_of[finest], band_rank[candidates["band"][finest]])
 
-    index = np.flatnonzero(use)
+    index = np.flatnonzero(is_representative)
     peak = positions["peak"][index]
     # The medians are multiples of 0.5, so distances that tie compare equal.
     distance2 = (positions["y"][index] - median_y[peak]) ** 2 + (positions["x"][index] - median_x[peak]) ** 2
@@ -2093,11 +2109,37 @@ def _locate_peaks(
     return location
 
 
+def _update_nearest_distance(peaks: np.ndarray, psf_fwhm: np.ndarray) -> None:
+    """Fill the distance from each peak to its nearest neighbor.
+
+    Parameters
+    ----------
+    peaks :
+        The detections with dtype `DETECTION_DTYPE`. The
+        ``nearest_distance`` and ``nearest_distance_fwhm`` fields are filled
+        in place.
+    psf_fwhm :
+        The PSF FWHM of each single band, in pixels.
+    """
+    nearest = np.full(len(peaks), np.inf)
+    if len(peaks) > 1:
+        yx = np.column_stack([peaks["y"], peaks["x"]]).astype(float)
+        nearest = cKDTree(yx).query(yx, k=2)[0][:, 1]
+    # The chi^2 plane takes the widest band's PSF.
+    plane_fwhm = np.append(psf_fwhm, psf_fwhm.max())
+    detected = (peaks["band_flags"][:, None] >> np.arange(len(plane_fwhm))) & 1 > 0
+    min_fwhm = np.where(detected, plane_fwhm, np.inf).min(axis=1)
+    # An added saturated peak was not detected in any band.
+    min_fwhm[~detected.any(axis=1)] = psf_fwhm.min()
+    peaks["nearest_distance"] = nearest
+    peaks["nearest_distance_fwhm"] = nearest / min_fwhm
+
+
 def _fill_position_errors(
     peaks: np.ndarray,
     positions: np.ndarray,
     candidates: np.ndarray,
-    use: np.ndarray,
+    is_representative: np.ndarray,
     psf_fwhm: np.ndarray,
     kernel_fwhm: np.ndarray,
 ) -> None:
@@ -2106,14 +2148,15 @@ def _fill_position_errors(
     Parameters
     ----------
     peaks :
-        The detections with ``y`` and ``x`` set. The error fields are filled
-        in place.
+        The detections with ``y``, ``x`` and ``band_flags`` set. The error
+        fields are filled in place.
     positions :
         The positions with ``peak`` filled.
     candidates :
         The candidates with ``position`` filled.
-    use :
-        The positions that describe each peak, from ``_unambiguous_members``.
+    is_representative :
+        Boolean mask with one entry per position, `True` where the position
+        represents its peak (see ``_unambiguous_members``).
     psf_fwhm :
         The PSF FWHM of each single band, in pixels.
     kernel_fwhm :
@@ -2122,9 +2165,9 @@ def _fill_position_errors(
 
     Notes
     -----
-    Every term is computed over the candidates of the ``use`` positions. The
-    statistical error of a candidate is its ``kernel_fwhm`` over
-    ``2.355 * significance``. Templates within a
+    Every term is computed over the candidates of the representative
+    positions. The statistical error of a candidate is its ``kernel_fwhm``
+    over ``2.355 * significance``. Templates within a
     band are not independent, so each band contributes its best candidate and
     the bands are combined by inverse variance. The chi^2 plane is a
     combination of the bands and is used only for a peak with no single-band
@@ -2134,14 +2177,13 @@ def _fill_position_errors(
     n_peaks = len(peaks)
     n_bands = len(psf_fwhm)
     position_of = candidates["position"]
-    keep = use[position_of]
+    keep = is_representative[position_of]
     peak = positions["peak"][position_of[keep]]
     band = candidates["band"][keep]
     template = candidates["template"][keep]
     y = candidates["y"][keep].astype(float)
     x = candidates["x"][keep].astype(float)
-    # The chi^2 plane takes the widest band's PSF.
-    plane_fwhm = np.append(psf_fwhm, psf_fwhm.max())
+    # The chi^2 plane takes the widest band's kernel.
     plane_width = np.concatenate([kernel_fwhm, kernel_fwhm.max(axis=1, keepdims=True)], axis=1)
 
     width = plane_width[template, band]
@@ -2170,14 +2212,7 @@ def _fill_position_errors(
         # fmax ignores the NaN scatter of a peak with too few candidates.
         peaks[f"err_{axis}"] = np.fmax(np.fmax(stat, scatter), 1 / np.sqrt(12))
 
-    nearest = np.full(n_peaks, np.inf)
-    if n_peaks > 1:
-        yx = np.column_stack([peaks["y"], peaks["x"]]).astype(float)
-        nearest = cKDTree(yx).query(yx, k=2)[0][:, 1]
-    min_fwhm = np.full(n_peaks, np.inf)
-    np.minimum.at(min_fwhm, peak, plane_fwhm[band])
-    peaks["nearest_distance"] = nearest
-    peaks["nearest_distance_fwhm"] = nearest / min_fwhm
+    _update_nearest_distance(peaks, psf_fwhm)
 
 
 def _build_detections(
@@ -2218,10 +2253,10 @@ def _build_detections(
     peak_of = positions["peak"]
     # To determine the location of a peak we only use positions that are
     # unambiguously contained in its clique.
-    use, fallback = _unambiguous_members(positions, n_peaks)
-    location = _locate_peaks(positions, candidates, use, n_peaks, psf_fwhm)
-    members = positions[use]
-    member_peak = peak_of[use]
+    is_representative, fallback = _unambiguous_members(positions, n_peaks)
+    location = _locate_peaks(positions, candidates, is_representative, n_peaks, psf_fwhm)
+    members = positions[is_representative]
+    member_peak = peak_of[is_representative]
 
     peaks["y"] = positions["y"][location]
     peaks["x"] = positions["x"][location]
@@ -2244,7 +2279,7 @@ def _build_detections(
     peaks["n_ambiguous"] = np.bincount(peak_of, weights=positions["ambiguous"], minlength=n_peaks)
     peaks["location_fallback"] = fallback
     peaks["search_capped"] = components["cap_hit"][positions["component"][location]]
-    _fill_position_errors(peaks, positions, candidates, use, psf_fwhm, kernel_fwhm)
+    _fill_position_errors(peaks, positions, candidates, is_representative, psf_fwhm, kernel_fwhm)
     return peaks
 
 
@@ -2309,7 +2344,7 @@ def _build_footprints(
     if np.any(component_of < 0):
         raise RuntimeError("A detected peak lies outside every footprint")
 
-    # Brightest first within a footprint, matching get_footprints.
+    # Most significant first within a footprint, matching get_footprints.
     order = np.lexsort((-peaks["peak_sigma"], component_of))
     footprints: list[Footprint] = []
     footprint_of = np.empty(len(peaks), dtype=int)
@@ -2400,7 +2435,12 @@ def find_structures(
     origin: tuple[int, int] = (0, 0),
     structure_thresh: float = 1.0,
 ) -> None:
-    """Label peaks by the connected region of the first template they share.
+    """Label each peak with the structure that contains it.
+
+    A structure is a connected region of pixels at or above
+    ``structure_thresh`` in the chi coadd of the narrowest template
+    searched. Pixels are connected through their edges and not their corners,
+    which is the default of `scipy.ndimage.label`.
 
     Parameters
     ----------
@@ -2414,23 +2454,23 @@ def find_structures(
     origin :
         The ``(y, x)`` location of the lower corner of ``significance``.
     structure_thresh :
-        The threshold in sigma above which pixels of ``significance`` are
-        connected into structures.
+        The threshold in sigma at or above which pixels of ``significance``
+        are connected into structures.
 
     Notes
     -----
     Spiral arms and star forming regions of a resolved galaxy are detected
     as separate peaks, which the deblender wants but a catalog user may not.
     In the chi coadd of a narrow template the pieces of a galaxy are
-    connected at a low threshold into one region, so the peaks of a region
-    are labeled with a common ``structure_id`` (counting from one, in raster
-    order of the region's first pixel) and the number of peaks it holds in
-    ``structure_peaks``. A region of three or more peaks is nearly always a
-    shredded galaxy, whereas a region of two is usually a pair of blended
+    connected at a low threshold into one structure. The peaks of a
+    structure share a ``structure_id`` (counting from one, in raster order
+    of the structure's first pixel), and ``structure_peaks`` is the number
+    of peaks it holds. A structure of three or more peaks is nearly always a
+    shredded galaxy, whereas a structure of two is usually a pair of blended
     stars, so ``structure_peaks`` is left for the user to cut on.
 
     A peak found only in one band, or only in a wider template, can sit on a
-    pixel below ``structure_thresh`` and belongs to no region: its
+    pixel below ``structure_thresh`` and belongs to no structure: its
     ``structure_peaks`` and ``structure_id`` are both zero.
     """
     y0, x0 = origin
@@ -2452,6 +2492,7 @@ def find_structures(
 
 
 def detect_peaks(
+    *,
     detection_image: np.ndarray,
     sigma: np.ndarray,
     origin: tuple[int, int] | None = None,
@@ -2634,3 +2675,130 @@ def detect_peaks(
         components=components,
         metadata=metadata,
     )
+
+
+def _deepest_pixel(region: np.ndarray) -> tuple[int, int]:
+    """Find the pixel of a region that is farthest from its edge.
+
+    Parameters
+    ----------
+    region :
+        A 2D boolean image with at least one `True` pixel. The border of the
+        image counts as an edge.
+
+    Returns
+    -------
+    y, x :
+        The index of the pixel. A tie goes to the pixel closest to the
+        centroid.
+
+    Notes
+    -----
+    The widest part of a saturated region is the core of the star. A bleed
+    trail shifts the centroid along the trail but leaves this pixel in place.
+    """
+    depth = distance_transform_edt(np.pad(region, 1))[1:-1, 1:-1]
+    deepest = np.argwhere(depth == depth.max())
+    centroid = np.argwhere(region).mean(axis=0)
+    y, x = deepest[np.argmin(np.sum((deepest - centroid) ** 2, axis=1))]
+    return int(y), int(x)
+
+
+def add_saturated_peaks(
+    result: PeakDetectionResult,
+    saturated: np.ndarray,
+    bad_pixel_mask: np.ndarray,
+    dilation_radius: float | Sequence[float] = 0,
+    origin: tuple[int, int] = (0, 0),
+) -> PeakDetectionResult:
+    """Add a peak to every saturated region that is suppressed in all bands.
+
+    Parameters
+    ----------
+    result :
+        The detections from `detect_peaks`. It is not modified.
+    saturated :
+        Per-band boolean mask with shape ``(n_bands, Ny, Nx)``, `True` where
+        a band is saturated.
+    bad_pixel_mask :
+        The mask of the same shape that was passed to `detect_peaks`.
+    dilation_radius :
+        The value that was passed to `detect_peaks`.
+    origin :
+        The ``(y, x)`` location of the lower corner of the masks.
+
+    Returns
+    -------
+    result :
+        The detections, followed by the added peaks. An added peak is flagged
+        ``saturated`` and has NaN for its significance and position errors.
+        Its location is only approximate. The neighbor, structure and
+        footprint fields of every peak account for the added ones.
+
+    Raises
+    ------
+    ValueError
+        Raised if the shape of a mask does not match the detections.
+
+    Notes
+    -----
+    Suppressing the peaks near bad pixels also removes a saturated star that
+    has no clean band, and leaves the deblender without a source for its flux.
+
+    A region is made of the pixels where every band suppresses its peaks and
+    at least one band is saturated. Think of it like a saturated footprint.
+    It cannot contain a detection, so each
+    region is given one peak, at its widest point. A saturated star is bright
+    enough to be detected in any band that is clean, so a saturated region
+    with a clean band and no detection, such as a piece of a bleed trail, is
+    not given a peak.
+    """
+    shape = (result.significance_map.shape[1] - 1,) + result.significance_map.shape[-2:]
+    for name, mask in (("saturated", saturated), ("bad_pixel_mask", bad_pixel_mask)):
+        if mask.shape != shape:
+            raise ValueError(f"{name} must have shape {shape}, got {mask.shape}")
+
+    # A peak that survives in any template is a detection, so the template
+    # with the smallest radius decides where nothing survives.
+    radius = float(np.min(dilation_radius))
+    # Create the union of the saturated mask in each band.
+    # This ensures that only saturated regions have peaks added.
+    added_mask = saturated.any(axis=0)
+    for band_mask in bad_pixel_mask:
+        # If a band is bad for some other reason then it can't
+        # be used for detection. So any pixel that is saturated in
+        # one band and has bad pixels of any kind in all of the
+        # others should have a peak added to the catalog.
+        added_mask &= _dilate_bad_mask(band_mask, radius)
+    if not added_mask.any():
+        # No saturated pixels lacked signal in all bands,
+        # so there is nothing to add.
+        return result
+
+    # Find the deepest pixel of each connected region of the added mask.
+    y0, x0 = origin
+    labels, _ = label(added_mask, structure=np.ones((3, 3)))
+    added_yx = []
+    for region_id, slices in enumerate(find_objects(labels), start=1):
+        y, x = _deepest_pixel(labels[slices] == region_id)
+        added_yx.append((y + slices[0].start + y0, x + slices[1].start + x0))
+
+    # Fill the fields of the added peaks.
+    added = np.zeros(len(added_yx), dtype=DETECTION_DTYPE)
+    for name in DETECTION_DTYPE.names:
+        if DETECTION_DTYPE[name].kind == "f":
+            added[name] = np.nan
+    added["y"], added["x"] = np.transpose(added_yx)
+    added["template"] = -1
+    added["saturated"] = True
+    # Update the peaks with the added ones and recalculate the nearest
+    # neighbor distances.
+    peaks = np.concatenate([result.peaks, added])
+    _update_nearest_distance(peaks, np.asarray(result.metadata["psf_fwhm"], dtype=float))
+
+    # Rebuild the footprints with the added peaks.
+    footprint_mask = footprints_to_image(result.footprints, Box(shape[1:], origin=origin)).data > 0
+    footprints = _build_footprints(footprint_mask | added_mask, peaks, origin)
+    find_structures(peaks, result.significance_map[0, -1], origin, result.metadata["structure_thresh"])
+    logger.info("Added %d peaks in saturated regions", len(added))
+    return replace(result, peaks=peaks, footprints=footprints)

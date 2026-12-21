@@ -39,15 +39,17 @@ from lsst.scarlet.lite.detect import (
     _chi_to_sigma,
     _clique_cover,
     _collapse_positions,
+    _deepest_pixel,
     _dilate_bad_mask,
     _find_peak_candidates,
     _group_peaks,
     _link_fractions,
     _locate_peaks,
     _max_shared_plane,
-    _plane_flags,
+    _get_plane_flags,
     _starlet_scale_factors,
     _unambiguous_members,
+    add_saturated_peaks,
     bbox_to_bounds,
     bounds_to_bbox,
     build_compensated_gaussians,
@@ -644,7 +646,9 @@ class TestPeakDetection(ScarletTestCase):
         psf_sigma = 2.5
         psf_fwhm = psf_sigma * SIGMA_TO_FWHM
         filtered, sigma = build_compensated_gaussians(self.images, self.variance, psf_sigma)
-        result = detect_peaks(filtered, sigma, peak_thresh=5, footprint_thresh=3, psf_fwhm=psf_fwhm)
+        result = detect_peaks(
+            detection_image=filtered, sigma=sigma, peak_thresh=5, footprint_thresh=3, psf_fwhm=psf_fwhm
+        )
         self.assertEqual(len(result.peaks), len(self.centers))
         for cy, cx in self.centers:
             matched = [p for p in result.peaks if abs(p["y"] - cy) <= 1 and abs(p["x"] - cx) <= 1]
@@ -656,8 +660,8 @@ class TestPeakDetection(ScarletTestCase):
 
         # The position error follows the supplied width.
         wide = detect_peaks(
-            filtered,
-            sigma,
+            detection_image=filtered,
+            sigma=sigma,
             peak_thresh=5,
             footprint_thresh=3,
             psf_fwhm=psf_fwhm,
@@ -668,13 +672,15 @@ class TestPeakDetection(ScarletTestCase):
     def test_detect_peaks_scale_validation(self):
         starlets, sigma = build_detection_starlets(self.images, self.variance, scales=3)
         with self.assertRaisesRegex(ValueError, "4D"):
-            detect_peaks(starlets[1], sigma[1])
+            detect_peaks(detection_image=starlets[1], sigma=sigma[1])
         with self.assertRaisesRegex(ValueError, "link_radius"):
-            detect_peaks(starlets[1:-1], sigma[1:-1], link_radius=[4.0])
+            detect_peaks(detection_image=starlets[1:-1], sigma=sigma[1:-1], link_radius=[4.0])
         with self.assertRaisesRegex(ValueError, "kernel_fwhm"):
-            detect_peaks(starlets[1:-1], sigma[1:-1], kernel_fwhm=np.ones((1, self.n_bands)))
+            detect_peaks(
+                detection_image=starlets[1:-1], sigma=sigma[1:-1], kernel_fwhm=np.ones((1, self.n_bands))
+            )
         with self.assertRaisesRegex(ValueError, "dilation_radius"):
-            detect_peaks(starlets[1:-1], sigma[1:-1], dilation_radius=[1.0, 2.0, 4.0])
+            detect_peaks(detection_image=starlets[1:-1], sigma=sigma[1:-1], dilation_radius=[1.0, 2.0, 4.0])
 
     def test_chi2_log_survival(self):
         c = np.array([0.5, 2.0, 8.0, 20.0])
@@ -971,13 +977,13 @@ class TestPeakDetection(ScarletTestCase):
                 (0, 0, 0, 1, 1.0),
             ]
         )
-        flags = _plane_flags(candidates, n_bands=3)
+        flags = _get_plane_flags(candidates, n_bands=3)
         assert_array_equal(flags, [1 << 0, 1 << 3, 1 << 4])
 
         # More than 63 planes cannot fit in an int64 bitmask.
         too_many = self._make_candidates([(0, 0, 0, 20, 1.0)])
         with self.assertRaisesRegex(ValueError, "at most 63 planes"):
-            _plane_flags(too_many, n_bands=3)
+            _get_plane_flags(too_many, n_bands=3)
 
     def test_collapse_positions(self):
         # Two candidates at the same pixel in different bands and templates
@@ -1181,8 +1187,8 @@ class TestPeakDetection(ScarletTestCase):
         positions["peak"] = 0
         if ambiguous is not None:
             positions["ambiguous"] = ambiguous
-        use, fallback = _unambiguous_members(positions, 1)
-        location = _locate_peaks(positions, candidates, use, 1, np.array(psf_fwhm))
+        is_representative, fallback = _unambiguous_members(positions, 1)
+        location = _locate_peaks(positions, candidates, is_representative, 1, np.array(psf_fwhm))
         return (int(positions["y"][location[0]]), int(positions["x"][location[0]])), bool(fallback[0])
 
     def test_locate_peaks_median(self):
@@ -1241,8 +1247,8 @@ class TestPeakDetection(ScarletTestCase):
         searched = np.arange(1, len(starlets) - 1)
         fwhm = np.broadcast_to(np.asarray(psf_fwhm, dtype=float), (len(images),))
         return detect_peaks(
-            starlets[searched],
-            sigma[searched],
+            detection_image=starlets[searched],
+            sigma=sigma[searched],
             psf_fwhm=psf_fwhm,
             dilation_radius=dilation_radius * 2.0 ** (searched - 1),
             link_radius=starlet_link_radius(searched, fwhm.max()),
@@ -1530,7 +1536,7 @@ class TestPeakDetection(ScarletTestCase):
     def test_detect_peaks_validation(self):
         starlets, sigma = build_detection_starlets(self.images, self.variance, scales=3)
         with self.assertRaisesRegex(ValueError, "one value per band"):
-            detect_peaks(starlets[1:-1], sigma[1:-1], psf_fwhm=[3.0, 3.0])
+            detect_peaks(detection_image=starlets[1:-1], sigma=sigma[1:-1], psf_fwhm=[3.0, 3.0])
         with self.assertRaisesRegex(ValueError, "radius_rule"):
             self._detect(self.images, self.variance, radius_rule="mean")
 
@@ -1666,3 +1672,143 @@ class TestPeakDetection(ScarletTestCase):
     def test_detect_peaks_bad_pixel_mask_validation(self):
         with self.assertRaisesRegex(ValueError, "bad_pixel_mask must have the shape"):
             self._detect(self.images, self.variance, bad_pixel_mask=np.zeros(self.shape, dtype=bool))
+
+    def _add_saturated(self, saturated, bad=None, origin=(0, 0)):
+        """Detect with the bad pixels suppressed, then add peaks."""
+        unusable = saturated if bad is None else saturated | bad
+        result = self._detect(
+            np.where(unusable, 0, self.images),
+            np.where(unusable, np.nan, self.variance),
+            scales=3,
+            peak_thresh=5,
+            footprint_thresh=3,
+            bad_pixel_mask=unusable,
+            dilation_radius=3.0,
+            origin=origin,
+        )
+        # The radius of each template searched by _detect.
+        return result, add_saturated_peaks(result, saturated, unusable, [3.0, 6.0], origin)
+
+    def _core(self, center, radius=5):
+        yy, xx = np.mgrid[: self.shape[0], : self.shape[1]]
+        return (yy - center[0]) ** 2 + (xx - center[1]) ** 2 <= radius**2
+
+    def _check_links(self, result):
+        """Check that the products of a result still refer to each other."""
+        counts = np.bincount(result.positions["peak"], minlength=len(result.peaks))
+        assert_array_equal(counts, result.peaks["n_positions"])
+        for row, peak in enumerate(result.peaks):
+            locations = [(p.y, p.x) for p in result.footprints[peak["footprint"]].peaks]
+            self.assertIn((peak["y"], peak["x"]), locations, f"peak {row}")
+
+    def test_deepest_pixel(self):
+        core = self._core((20, 30))
+        self.assertEqual(_deepest_pixel(core), (20, 30))
+        # A bleed trail on one side moves the centroid but not the core.
+        trail = core.copy()
+        trail[20:60, 29:32] = True
+        self.assertGreater(np.argwhere(trail).mean(axis=0)[0], 25)
+        self.assertEqual(_deepest_pixel(trail), (20, 30))
+        # Every pixel of a line is equally deep, so the middle one is used.
+        line = np.zeros(self.shape, dtype=bool)
+        line[10:21, 5] = True
+        self.assertEqual(_deepest_pixel(line), (15, 5))
+
+    def test_add_saturated_lost_star(self):
+        origin = (100, 200)
+        cy, cx = self.centers[0]
+        saturated = np.tile(self._core((cy, cx)), (self.n_bands, 1, 1))
+        result, updated = self._add_saturated(saturated, origin=origin)
+        before = result.peaks.copy()
+        inside = saturated[0][result.peaks["y"] - origin[0], result.peaks["x"] - origin[1]]
+        self.assertFalse(inside.any())
+
+        self.assertEqual(len(updated.peaks), len(result.peaks) + 1)
+        peak = updated.peaks[updated.peaks["saturated"]]
+        self.assertEqual(len(peak), 1)
+        self.assertEqual((peak["y"][0], peak["x"][0]), (cy + origin[0], cx + origin[1]))
+        self.assertEqual(peak["n_candidates"][0], 0)
+        self.assertEqual(peak["band_flags"][0], 0)
+        self.assertTrue(np.isnan(peak["peak_sigma"][0]))
+        self.assertTrue(np.isfinite(peak["nearest_distance"][0]))
+        self._check_links(updated)
+        assert_array_equal(result.peaks, before)
+
+    def test_add_saturated_offset_masks(self):
+        # The bands saturate in different pixels. No pixel is saturated in
+        # every band but the peak is suppressed in all of them.
+        cy, cx = self.centers[0]
+        saturated = np.zeros_like(self.images, dtype=bool)
+        saturated[0, cy, cx - 1 : cx + 1] = True
+        saturated[1, cy, cx : cx + 2] = True
+        saturated[2, cy + 1, cx] = True
+        self.assertFalse(saturated.all(axis=0).any())
+        _, updated = self._add_saturated(saturated)
+        peak = updated.peaks[updated.peaks["saturated"]]
+        self.assertEqual([(p["y"], p["x"]) for p in peak], [(cy, cx)])
+
+    def test_add_saturated_no_data(self):
+        # The star is saturated in one band and has no data in the others. It
+        # touches a larger area with no data in any band, which must not pull
+        # the peak off of the star or get a peak of its own.
+        core = self._core(self.centers[0])
+        bad = np.zeros_like(self.images, dtype=bool)
+        bad[1:, core] = True
+        bad[:, 24:, :30] = True
+        saturated = np.zeros_like(bad)
+        saturated[0, core] = True
+        _, updated = self._add_saturated(saturated, bad)
+        peak = updated.peaks[updated.peaks["saturated"]]
+        self.assertEqual([(p["y"], p["x"]) for p in peak], [self.centers[0]])
+
+        # Bad pixels alone never add a peak.
+        result, updated = self._add_saturated(np.zeros_like(bad), bad)
+        self.assertIs(updated, result)
+
+    def test_add_saturated_clean_band(self):
+        # Two sources detected in the clean band share one saturated region,
+        # and a detached bleed trail has no detection. None of them are lost
+        # in every band, unlike the third star.
+        saturated = np.zeros_like(self.images, dtype=bool)
+        saturated[1:, 5:30, 5:60] = True
+        saturated[1:, 40:60, 10:13] = True
+        result, updated = self._add_saturated(saturated)
+        self.assertIs(updated, result)
+        in_region = (result.peaks["y"] < 30) & (result.peaks["x"] < 60)
+        self.assertGreater(in_region.sum(), 1)
+
+        saturated[:, self._core(self.centers[1])] = True
+        result, updated = self._add_saturated(saturated)
+        n_peaks = len(result.peaks)
+        self.assertEqual(len(updated.peaks), n_peaks + 1)
+        for name in ("y", "x", "peak_sigma", "band_flags", "n_positions", "saturated"):
+            assert_array_equal(updated.peaks[name][:n_peaks], result.peaks[name])
+        self.assertEqual((updated.peaks["y"][-1], updated.peaks["x"][-1]), self.centers[1])
+        self._check_links(updated)
+
+    def test_add_saturated_stars_joined_by_trails(self):
+        # Two cores saturated in every band are joined in only two of them.
+        saturated = np.zeros_like(self.images, dtype=bool)
+        first, second = self.centers[0], self.centers[2]
+        saturated[:, self._core(first) | self._core(second)] = True
+        saturated[1:, 16, 15:51] = True
+        _, updated = self._add_saturated(saturated)
+        peak = updated.peaks[updated.peaks["saturated"]]
+        self.assertEqual({(p["y"], p["x"]) for p in peak}, {first, second})
+        self._check_links(updated)
+
+    def test_add_saturated_no_detections(self):
+        self.images[:] = 0
+        saturated = np.tile(self._core((30, 30)), (self.n_bands, 1, 1))
+        result, updated = self._add_saturated(saturated)
+        self.assertEqual(len(result.peaks), 0)
+        self.assertEqual(len(updated.peaks), 1)
+        self._check_links(updated)
+
+    def test_add_saturated_validation(self):
+        saturated = np.zeros_like(self.images, dtype=bool)
+        result, _ = self._add_saturated(saturated)
+        with self.assertRaisesRegex(ValueError, "saturated must have shape"):
+            add_saturated_peaks(result, saturated[0], saturated)
+        with self.assertRaisesRegex(ValueError, "bad_pixel_mask must have shape"):
+            add_saturated_peaks(result, saturated, saturated[:1])
