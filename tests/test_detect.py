@@ -23,53 +23,61 @@ import os
 
 import numpy as np
 from lsst.scarlet.lite import Box, Image
-from lsst.scarlet.lite.detect import (
-    CANDIDATE_DTYPE,
-    COMPONENT_DTYPE,
-    COUNT_COVERS_MAX,
-    DETECTION_DTYPE,
-    PAIR_DTYPE,
-    POSITION_DTYPE,
-    SIGMA_TO_FWHM,
+from lsst.scarlet.lite import detect as legacy_detect
+from lsst.scarlet.lite import detect_pybind11 as legacy_detect_pybind11
+from lsst.scarlet.lite.detect import detect_footprints, get_detect_wavelets, get_wavelets
+from lsst.scarlet.lite.detection.detect import (
     _build_footprints,
-    _build_pairs,
-    _build_significance_map,
-    _chi2_log_survival,
-    _chi2_to_sigma,
-    _chi_to_sigma,
-    _clique_cover,
-    _collapse_positions,
     _deepest_pixel,
     _dilate_bad_mask,
     _find_peak_candidates,
-    _group_peaks,
-    _link_fractions,
-    _locate_peaks,
-    _max_shared_plane,
-    _get_plane_flags,
-    _starlet_scale_factors,
-    _unambiguous_members,
     add_saturated_peaks,
-    bbox_to_bounds,
-    bounds_to_bbox,
-    build_compensated_gaussians,
-    build_detection_starlets,
-    detect_footprints,
     detect_peaks,
     find_structures,
-    footprints_to_image,
-    get_detect_wavelets,
-    get_wavelets,
-    starlet_kernel_fwhm,
-    starlet_link_radius,
 )
-from lsst.scarlet.lite.detect_pybind11 import (
+from lsst.scarlet.lite.detection.detect_pybind11 import (
     Footprint,
     Peak,
     get_connected_multipeak,
     get_connected_pixels,
     get_footprints,
     peaks_to_footprints,
+)
+from lsst.scarlet.lite.detection.filters import (
+    SIGMA_TO_FWHM,
+    _starlet_scale_factors,
+    build_compensated_gaussians,
+    build_detection_starlets,
+    starlet_kernel_fwhm,
+    starlet_link_radius,
+)
+from lsst.scarlet.lite.detection.footprint import bbox_to_bounds, bounds_to_bbox, footprints_to_image
+from lsst.scarlet.lite.detection.graph import (
+    COUNT_COVERS_MAX,
+    _build_pairs,
+    _clique_cover,
+    _link_fractions,
+    _max_shared_plane,
+)
+from lsst.scarlet.lite.detection.grouping import (
+    _collapse_positions,
+    _get_plane_flags,
+    _group_peaks,
+    _locate_peaks,
+    _unambiguous_members,
+)
+from lsst.scarlet.lite.detection.schema import (
+    CANDIDATE_DTYPE,
+    COMPONENT_DTYPE,
+    DETECTION_DTYPE,
+    PAIR_DTYPE,
+    POSITION_DTYPE,
+)
+from lsst.scarlet.lite.detection.significance import (
+    _build_significance_map,
+    _chi2_log_survival,
+    _chi2_to_sigma,
+    _chi_to_sigma,
 )
 from lsst.scarlet.lite.utils import integrated_circular_gaussian
 from lsst.scarlet.lite.wavelet import starlet_transform
@@ -487,6 +495,38 @@ class TestDetect(ScarletTestCase):
             wavelets = get_detect_wavelets(images, variance)
 
         self.assertTupleEqual(wavelets.shape, (4, 58, 48))
+
+
+class TestDeprecatedModules(ScarletTestCase):
+    def test_detect(self):
+        bounds = (3, 7, 2, 9)
+        with self.assertWarns(FutureWarning):
+            bbox = legacy_detect.bounds_to_bbox(bounds)
+        self.assertBoxEqual(bbox, bounds_to_bbox(bounds))
+        with self.assertWarns(FutureWarning):
+            self.assertEqual(legacy_detect.bbox_to_bounds(bbox), bounds)
+
+        footprint = Footprint(np.ones((5, 8), dtype=bool), [], bounds)
+        with self.assertWarns(FutureWarning):
+            image = legacy_detect.footprints_to_image([footprint], bbox)
+        self.assertImageEqual(image, footprints_to_image([footprint], bbox))
+        self.assertIs(legacy_detect.Footprint, Footprint)
+
+    def test_detect_pybind11(self):
+        image = np.zeros((9, 9), dtype=np.float32)
+        image[3:6, 3:6] = 10
+        kwargs = dict(min_separation=1, min_area=1, peak_thresh=1, footprint_thresh=1)
+        with self.assertWarns(FutureWarning):
+            footprints = legacy_detect_pybind11.get_footprints(image, **kwargs)
+        truth = get_footprints(image, **kwargs)
+        self.assertEqual(len(footprints), 1)
+        assert_array_equal(footprints[0].bounds, truth[0].bounds)
+        with self.assertWarns(FutureWarning):
+            peaks = legacy_detect_pybind11.get_peaks(image, 1, 1, 0, 0)
+        self.assertEqual(len(peaks), 1)
+
+        self.assertIs(legacy_detect_pybind11.Footprint, Footprint)
+        self.assertIs(legacy_detect_pybind11.Peak, Peak)
 
 
 class TestPeakDetection(ScarletTestCase):

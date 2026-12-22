@@ -26,7 +26,7 @@ import numpy as np
 
 from .bbox import Box
 from .component import FactorizedComponent
-from .detect import bounds_to_bbox
+from .detection.footprint import bounds_to_bbox
 from .image import Image
 from .measure import calculate_snr
 from .observation import Observation

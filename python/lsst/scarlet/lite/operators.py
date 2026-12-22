@@ -4,7 +4,7 @@ from typing import Any, Callable, Sequence, cast
 
 import numpy as np
 import numpy.typing as npt
-from lsst.scarlet.lite.detect_pybind11 import get_connected_pixels  # type: ignore
+from lsst.scarlet.lite.detection.detect_pybind11 import get_connected_pixels  # type: ignore
 from lsst.scarlet.lite.operators_pybind11 import new_monotonicity  # type: ignore
 
 from .bbox import Box

@@ -29,8 +29,8 @@ import numpy as np
 
 from ..bbox import Box
 from ..component import Component, FactorizedComponent
-from ..detect import footprints_to_image
-from ..detect_pybind11 import get_connected_multipeak, get_footprints  # type: ignore
+from ..detection.detect_pybind11 import get_connected_multipeak, get_footprints  # type: ignore
+from ..detection.footprint import footprints_to_image
 from ..image import Image
 from ..parameters import Parameter, parameter
 
@@ -104,8 +104,6 @@ class FactorizedFreeFormComponent(FactorizedComponent):
         This is the main difference between an `SedComponent` and a
         `FactorizedComponent`, since this component has fewer constraints.
         """
-        from lsst.scarlet.lite.detect_pybind11 import get_connected_multipeak, get_footprints  # type: ignore
-
         if self.bg_thresh is not None and isinstance(self.bg_rms, np.ndarray):
             bg_thresh = self.bg_rms * self.bg_thresh
             # Enforce background thresholding

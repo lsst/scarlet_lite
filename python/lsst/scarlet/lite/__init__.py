@@ -1,4 +1,4 @@
-from . import detect
+from . import detect, detection
 from .bbox import *
 from .blend import *
 from .component import *
