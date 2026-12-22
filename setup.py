@@ -64,16 +64,23 @@ class GetEigenInclude(object):
             return peigen.header_path
 
 
+# The Eigen headers in peigen have an error in a template that is never
+# instantiated, which GCC 15 and later reject unless this is disabled.
+# Compilers that do not know the option ignore it.
+compile_args = ["-Wno-template-body"]
+
 ext_modules = [
     Pybind11Extension(
         "lsst.scarlet.lite.detection.detect_pybind11",
         ["python/lsst/scarlet/lite/detection/detect_pybind11.cc"],
         include_dirs=[GetEigenInclude()],
+        extra_compile_args=compile_args,
     ),
     Pybind11Extension(
         "lsst.scarlet.lite.operators_pybind11",
         ["python/lsst/scarlet/lite/operators_pybind11.cc"],
         include_dirs=[GetEigenInclude()],
+        extra_compile_args=compile_args,
     ),
 ]
 
