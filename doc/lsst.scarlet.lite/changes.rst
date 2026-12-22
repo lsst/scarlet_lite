@@ -4,6 +4,12 @@
 Unreleased
 =================
 
+Detection subpackage
+--------------------
+- Detection code now lives in the ``lsst.scarlet.lite.detection`` subpackage, split into ``filters`` (starlet and compensated Gaussian detection images), ``significance`` (chi^2 to Gaussian sigma), ``graph`` (minimum clique cover), ``grouping`` (merging candidates into peaks), ``detect`` (``detect_peaks`` and ``add_saturated_peaks``), ``footprint`` and ``schema``. The public functions are importable from ``lsst.scarlet.lite.detection`` directly.
+- ``lsst.scarlet.lite.detect`` and ``lsst.scarlet.lite.detect_pybind11`` are deprecated and will be removed after v31.0. Their functions still work but emit a ``FutureWarning``; import from ``lsst.scarlet.lite.detection`` and ``lsst.scarlet.lite.detection.detect_pybind11`` instead.
+- ``astropy`` is an optional dependency, installed with the new ``detect`` extra; without it only the footprint, filter and significance functions of ``lsst.scarlet.lite.detection`` are available.
+
 Bug Fixes
 ---------
 - ``get_footprints`` (and the higher-level ``detect_footprints``) now keeps a footprint whose tight bounding box exactly equals ``min_area``. The C++ pre-filter previously used strict ``>``, so a footprint occupying every pixel of, e.g., a 2x2 box with ``min_area=4`` was rejected before the documented ``>=`` check on the actual pixel count was reached. Users who tuned ``min_area`` against the previous behavior may now see additional, slightly smaller footprints that just meet the threshold; raise ``min_area`` by one to recover the old cut.

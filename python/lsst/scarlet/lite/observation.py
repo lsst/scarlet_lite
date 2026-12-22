@@ -73,7 +73,7 @@ def get_filter_coords(filter_values: np.ndarray, center: tuple[int, int] | None 
     return coords
 
 
-def get_filter_bounds(coords: np.ndarray) -> tuple[int, int, int, int]:
+def get_filter_bounds(coords: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Get the slices in x and y to apply a filter
 
     Parameters
@@ -85,7 +85,9 @@ def get_filter_bounds(coords: np.ndarray) -> tuple[int, int, int, int]:
     Returns
     -------
     y_start, y_end, x_start, x_end:
-        The start and end of each slice that is passed to `apply_filter`.
+        Integer arrays with one element per row of ``coords``, giving the
+        start and end of the slice for that filter pixel. These are the
+        index vectors that `apply_filter` expects.
     """
     z = np.zeros((len(coords),), dtype=int)
     # Set the y slices
@@ -97,7 +99,11 @@ def get_filter_bounds(coords: np.ndarray) -> tuple[int, int, int, int]:
     return y_start, y_end, x_start, x_end
 
 
-def convolve(image: np.ndarray, psf: np.ndarray, bounds: tuple[int, int, int, int]):
+def convolve(
+    image: np.ndarray,
+    psf: np.ndarray,
+    bounds: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+):
     """Convolve an image with a PSF in real space
 
     Parameters
@@ -108,7 +114,9 @@ def convolve(image: np.ndarray, psf: np.ndarray, bounds: tuple[int, int, int, in
         The psf to convolve the image with.
     bounds:
         The filter bounds required by the ``apply_filter`` C++ method,
-        usually obtained by calling `get_filter_bounds`.
+        usually obtained by calling `get_filter_bounds`: four integer
+        arrays (``y_start``, ``y_end``, ``x_start``, ``x_end``) with one
+        element per PSF pixel.
     """
     from lsst.scarlet.lite.operators_pybind11 import apply_filter  # type: ignore
 
@@ -262,7 +270,7 @@ class Observation:
             self.diff_kernel = None
             self.grad_kernel = None
 
-        self._convolution_bounds: tuple[int, int, int, int] | None = None
+        self._convolution_bounds: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
 
     @property
     def bands(self) -> tuple:
@@ -518,7 +526,7 @@ class Observation:
         return self.images.dtype
 
     @property
-    def convolution_bounds(self) -> tuple[int, int, int, int]:
+    def convolution_bounds(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Build the slices needed for convolution in real space"""
         if self._convolution_bounds is None:
             coords = get_filter_coords(cast(Fourier, self.diff_kernel).image[0])

@@ -19,17 +19,24 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+"""Deprecated location of the detection code.
+
+.. deprecated:: v31.0
+    Use `lsst.scarlet.lite.detection` instead. This module will be removed
+    after v31.0.
+"""
+
 from __future__ import annotations
 
-import logging
 from typing import Sequence
 
 import numpy as np
-from lsst.scarlet.lite.detect_pybind11 import Footprint, get_footprints  # type: ignore
+from deprecated.sphinx import deprecated  # type: ignore
 
-from .bbox import Box, overlapped_slices
+from .bbox import Box
+from .detection import footprint as _footprint
+from .detection.detect_pybind11 import Footprint, get_footprints  # type: ignore
 from .image import Image
-from .utils import continue_class
 from .wavelet import (
     get_multiresolution_support,
     get_starlet_scales,
@@ -37,134 +44,55 @@ from .wavelet import (
     starlet_transform,
 )
 
-logger = logging.getLogger("scarlet.detect")
 
-
+@deprecated(
+    reason="Moved to lsst.scarlet.lite.detection.bounds_to_bbox. "
+    "lsst.scarlet.lite.detect will be removed after v31.0.",
+    version="v31.0",
+    category=FutureWarning,
+)
 def bounds_to_bbox(bounds: tuple[int, int, int, int]) -> Box:
-    """Convert the bounds of a Footprint into a Box
+    """Convert the bounds of a `Footprint` into a `Box`.
 
-    Notes
-    -----
-    Unlike slices, the bounds are _inclusive_ of the end points.
-
-    Parameters
-    ----------
-    bounds:
-        The bounds of the `Footprint` as a `tuple` of
-        ``(bottom, top, left, right)``.
-    Returns
-    -------
-    result:
-        The `Box` created from the bounds
+    See `lsst.scarlet.lite.detection.bounds_to_bbox`.
     """
-    return Box(
-        (bounds[1] + 1 - bounds[0], bounds[3] + 1 - bounds[2]),
-        origin=(bounds[0], bounds[2]),
-    )
+    return _footprint.bounds_to_bbox(bounds)
 
 
+@deprecated(
+    reason="Moved to lsst.scarlet.lite.detection.bbox_to_bounds. "
+    "lsst.scarlet.lite.detect will be removed after v31.0.",
+    version="v31.0",
+    category=FutureWarning,
+)
 def bbox_to_bounds(bbox: Box) -> tuple[int, int, int, int]:
-    """Convert a Box into the bounds of a Footprint
+    """Convert a `Box` into the bounds of a `Footprint`.
 
-    Parameters
-    ----------
-    bbox:
-        The `Box` to convert into bounds.
-
-    Returns
-    -------
-    result:
-        The bounds of the `Footprint` as a `tuple` of
-        ``(bottom, top, left, right)``.
-
-    Notes
-    -----
-    Unlike slices, the bounds are _inclusive_ of the end points.
+    See `lsst.scarlet.lite.detection.bbox_to_bounds`.
     """
-    bounds = (
-        bbox.origin[0],
-        bbox.origin[0] + bbox.shape[0] - 1,
-        bbox.origin[1],
-        bbox.origin[1] + bbox.shape[1] - 1,
-    )
-    return bounds
+    return _footprint.bbox_to_bounds(bbox)
 
 
-@continue_class
-class Footprint:  # type: ignore # noqa
-    @property
-    def bbox(self) -> Box:
-        """Bounding box for the Footprint
-
-        Returns
-        -------
-        bbox:
-            The minimal `Box` that contains the entire `Footprint`.
-        """
-        return bounds_to_bbox(self.bounds)  # type: ignore
-
-    @property
-    def yx0(self) -> tuple[int, int]:
-        """Origin in y, x of the lower left corner of the footprint"""
-        return self.bounds[0], self.bounds[2]  # type: ignore
-
-    def intersection(self, other: Footprint) -> Image | None:
-        """The intersection of two footprints
-
-        Parameters
-        ----------
-        other:
-            The other footprint to compare.
-
-        Returns
-        -------
-        intersection:
-            The intersection of two footprints.
-        """
-        footprint1 = Image(self.data, yx0=self.yx0)  # type: ignore
-        footprint2 = Image(other.data, yx0=other.yx0)  # type: ignore # noqa
-        return footprint1 & footprint2
-
-    def union(self, other: Footprint) -> Image | None:
-        """The union of two footprints
-
-        Parameters
-        ----------
-        other:
-            The other footprint to compare.
-
-        Returns
-        -------
-        union:
-            The union of two footprints.
-        """
-        footprint1 = Image(self.data, yx0=self.yx0)  # type: ignore
-        footprint2 = Image(other.data, yx0=other.yx0)
-        return footprint1 | footprint2
-
-
+@deprecated(
+    reason="Moved to lsst.scarlet.lite.detection.footprints_to_image. "
+    "lsst.scarlet.lite.detect will be removed after v31.0.",
+    version="v31.0",
+    category=FutureWarning,
+)
 def footprints_to_image(footprints: Sequence[Footprint], bbox: Box) -> Image:
-    """Convert a set of scarlet footprints to a pixelized image.
+    """Convert a set of footprints to a segmentation image.
 
-    Parameters
-    ----------
-    footprints:
-        The footprints to convert into an image.
-    box:
-        The full box of the image that will contain the footprints.
-
-    Returns
-    -------
-    result:
-        The image created from the footprints.
+    See `lsst.scarlet.lite.detection.footprints_to_image`.
     """
-    result = Image.from_box(bbox, dtype=int)
-    for k, footprint in enumerate(footprints):
-        slices = overlapped_slices(result.bbox, footprint.bbox)
-        result.data[slices[0]] += footprint.data[slices[1]] * (k + 1)
-    return result
+    return _footprint.footprints_to_image(footprints, bbox)
 
 
+@deprecated(
+    reason="get_wavelets is only used by the deprecated detect_footprints "
+    "and will be removed after v31.0.",
+    version="v31.0",
+    category=FutureWarning,
+)
 def get_wavelets(
     images: np.ndarray,
     variance: np.ndarray,
@@ -209,6 +137,11 @@ def get_wavelets(
     return coeffs
 
 
+@deprecated(
+    reason="get_detect_wavelets is superseded by detect_peaks and will be " "removed after v31.0.",
+    version="v31.0",
+    category=FutureWarning,
+)
 def get_detect_wavelets(images: np.ndarray, variance: np.ndarray, scales: int = 3) -> np.ndarray:
     """Get an array of wavelet coefficents to use for detection
 
@@ -246,6 +179,12 @@ def get_detect_wavelets(images: np.ndarray, variance: np.ndarray, scales: int = 
     return (support.support * _coeffs).astype(images.dtype)
 
 
+@deprecated(
+    reason="detect_footprints is replaced by detect_peaks and will be removed after v31.0. "
+    "Use detect_peaks instead.",
+    version="v31.0",
+    category=FutureWarning,
+)
 def detect_footprints(
     images: np.ndarray,
     variance: np.ndarray,
@@ -348,14 +287,14 @@ def detect_footprints(
         detection[~mask] = 0
     # Detect peaks on the detection image
     footprints = get_footprints(
-        detection,
-        min_separation,
-        min_area,
-        peak_thresh,
-        footprint_thresh,
-        find_peaks,
-        origin[0],
-        origin[1],
+        image=detection,
+        min_separation=min_separation,
+        min_area=min_area,
+        peak_thresh=peak_thresh,
+        footprint_thresh=footprint_thresh,
+        find_peaks=find_peaks,
+        y0=origin[0],
+        x0=origin[1],
     )
 
     return footprints
