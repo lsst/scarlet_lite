@@ -22,6 +22,7 @@
 import os
 
 import numpy as np
+from astropy.table import Table
 from lsst.scarlet.lite import Box, Image
 from lsst.scarlet.lite import detect as legacy_detect
 from lsst.scarlet.lite import detect_pybind11 as legacy_detect_pybind11
@@ -1852,3 +1853,26 @@ class TestPeakDetection(ScarletTestCase):
             add_saturated_peaks(result, saturated[0], saturated)
         with self.assertRaisesRegex(ValueError, "bad_pixel_mask must have shape"):
             add_saturated_peaks(result, saturated, saturated[:1])
+
+    def test_result_tables(self):
+        saturated = np.tile(self._core(self.centers[0]), (self.n_bands, 1, 1))
+        result, updated = self._add_saturated(saturated)
+        self.assertTrue(updated.peaks["saturated"].any())
+        dtypes = {
+            "peaks": DETECTION_DTYPE,
+            "positions": POSITION_DTYPE,
+            "candidates": CANDIDATE_DTYPE,
+            "pairs": PAIR_DTYPE,
+            "components": COMPONENT_DTYPE,
+        }
+        for detected in (result, updated):
+            for name, dtype in dtypes.items():
+                table = getattr(detected, name)
+                self.assertIsInstance(table, Table)
+                self.assertEqual(table.as_array().dtype, dtype)
+                self.assertEqual(table.meta, detected.metadata)
+                for column in table.itercols():
+                    self.assertTrue(column.description, f"{name}[{column.name}]")
+            self.assertEqual(detected.peaks["x"].unit, "pix")
+            self.assertEqual(detected.peaks["moment_xy"].unit, "pix2")
+            self.assertIsNone(detected.peaks["peak_sigma"].unit)

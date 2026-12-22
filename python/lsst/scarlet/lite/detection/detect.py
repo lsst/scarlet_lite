@@ -28,6 +28,7 @@ from dataclasses import replace
 from typing import Sequence
 
 import numpy as np
+from astropy.table import Table
 from scipy.ndimage import binary_dilation, distance_transform_edt, find_objects, label
 
 from ..bbox import Box
@@ -35,7 +36,16 @@ from .detect_pybind11 import Footprint, Peak, get_footprints  # type: ignore
 from .footprint import footprints_to_image
 from .graph import RADIUS_RULES, SEARCH_CAP
 from .grouping import _group_peaks, _update_nearest_distance
-from .schema import CANDIDATE_DTYPE, DETECTION_DTYPE, PeakDetectionResult
+from .schema import (
+    _CANDIDATE_SCHEMA,
+    _COMPONENT_SCHEMA,
+    _DETECTION_SCHEMA,
+    _PAIR_SCHEMA,
+    _POSITION_SCHEMA,
+    CANDIDATE_DTYPE,
+    DETECTION_DTYPE,
+    PeakDetectionResult,
+)
 from .significance import _build_significance_map
 
 logger = logging.getLogger("scarlet.detect")
@@ -249,7 +259,7 @@ def _build_footprints(
 
 
 def find_structures(
-    peaks: np.ndarray,
+    peaks: Table | np.ndarray,
     significance: np.ndarray,
     origin: tuple[int, int] = (0, 0),
     structure_thresh: float = 1.0,
@@ -264,9 +274,9 @@ def find_structures(
     Parameters
     ----------
     peaks :
-        The detections with dtype `DETECTION_DTYPE`, all inside
-        ``significance``. The ``structure_peaks`` and ``structure_id``
-        fields are filled in place.
+        The detections, all inside ``significance``, as a table or a
+        structured array with dtype `DETECTION_DTYPE`. The
+        ``structure_peaks`` and ``structure_id`` fields are filled in place.
     significance :
         The chi coadd plane of the narrowest template searched, with shape
         ``(Ny, Nx)`` and in units of Gaussian sigma.
@@ -485,13 +495,13 @@ def detect_peaks(
         "structure_thresh": float(structure_thresh),
     }
     return PeakDetectionResult(
-        peaks=peaks,
+        peaks=_DETECTION_SCHEMA.to_table(peaks, metadata),
         footprints=footprints,
-        positions=positions,
-        candidates=candidates,
+        positions=_POSITION_SCHEMA.to_table(positions, metadata),
+        candidates=_CANDIDATE_SCHEMA.to_table(candidates, metadata),
         significance_map=significance_map,
-        pairs=pairs,
-        components=components,
+        pairs=_PAIR_SCHEMA.to_table(pairs, metadata),
+        components=_COMPONENT_SCHEMA.to_table(components, metadata),
         metadata=metadata,
     )
 
@@ -612,7 +622,7 @@ def add_saturated_peaks(
     added["saturated"] = True
     # Update the peaks with the added ones and recalculate the nearest
     # neighbor distances.
-    peaks = np.concatenate([result.peaks, added])
+    peaks = np.concatenate([result.peaks.as_array(), added])
     _update_nearest_distance(peaks, np.asarray(result.metadata["psf_fwhm"], dtype=float))
 
     # Rebuild the footprints with the added peaks.
@@ -620,4 +630,4 @@ def add_saturated_peaks(
     footprints = _build_footprints(footprint_mask | added_mask, peaks, origin)
     find_structures(peaks, result.significance_map[0, -1], origin, result.metadata["structure_thresh"])
     logger.info("Added %d peaks in saturated regions", len(added))
-    return replace(result, peaks=peaks, footprints=footprints)
+    return replace(result, peaks=_DETECTION_SCHEMA.to_table(peaks, result.peaks.meta), footprints=footprints)

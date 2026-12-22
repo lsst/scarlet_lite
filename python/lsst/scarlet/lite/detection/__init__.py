@@ -1,5 +1,3 @@
-from . import graph, grouping
-from .detect import *
 from .detect_pybind11 import (
     Peak,
     get_connected_multipeak,
@@ -10,5 +8,15 @@ from .detect_pybind11 import (
 )
 from .filters import *
 from .footprint import *
-from .schema import *
 from .significance import *
+
+# Peak detection returns astropy tables. astropy is an optional dependency,
+# installed with the ``detect`` extra.
+try:
+    import astropy.table
+except ImportError:
+    pass
+else:
+    from . import graph, grouping
+    from .detect import *
+    from .schema import *
