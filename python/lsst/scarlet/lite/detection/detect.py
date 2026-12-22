@@ -614,9 +614,9 @@ def add_saturated_peaks(
 
     # Fill the fields of the added peaks.
     added = np.zeros(len(added_yx), dtype=DETECTION_DTYPE)
-    for name in DETECTION_DTYPE.names:
-        if DETECTION_DTYPE[name].kind == "f":
-            added[name] = np.nan
+    for column in _DETECTION_SCHEMA.columns:
+        if column.dtype is float:
+            added[column.name] = np.nan
     added["y"], added["x"] = np.transpose(added_yx)
     added["template"] = -1
     added["saturated"] = True

@@ -1,4 +1,4 @@
-from .detect_pybind11 import (
+from .detect_pybind11 import (  # type: ignore
     Peak,
     get_connected_multipeak,
     get_connected_pixels,
