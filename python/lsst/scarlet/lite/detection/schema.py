@@ -117,7 +117,7 @@ _CANDIDATE_SCHEMA = _TableSchema(
         _Column(
             "saddle",
             float,
-            "Significance in sigma at which the basin of the candidate joined that of a brighter "
+            "Significance in sigma of the highest saddle connecting the candidate to a brighter "
             "candidate in its plane; NaN for the brightest candidate in a footprint",
         ),
         _Column("position", int, "Row of the candidate's position in the positions table"),

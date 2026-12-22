@@ -3,7 +3,6 @@ from .detect_pybind11 import (  # type: ignore
     get_connected_multipeak,
     get_connected_pixels,
     get_footprints,
-    get_peaks,
     peaks_to_footprints,
 )
 from .filters import *

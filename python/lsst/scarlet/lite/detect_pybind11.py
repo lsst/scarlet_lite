@@ -60,8 +60,8 @@ def get_connected_multipeak(*args, **kwargs):
 
 
 @deprecated(
-    reason="Moved to lsst.scarlet.lite.detection.detect_pybind11.get_peaks. "
-    "lsst.scarlet.lite.detect_pybind11 will be removed after v31.0.",
+    reason="get_peaks is no longer used by get_footprints and will be removed after v31.0. "
+    "Use lsst.scarlet.lite.detection.get_footprints, which returns each footprint with its peaks.",
     version="v31.0",
     category=FutureWarning,
 )

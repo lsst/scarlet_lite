@@ -251,4 +251,7 @@ class TestWavelet(ScarletTestCase):
         # The transform is linear, so for pure noise the true per-scale
         # coefficient noise is the std of each scale's coefficients.
         true_sigma = np.array([scale.std() for scale in starlets])
+        # The estimate runs a few percent low and scatters by several percent
+        # at the coarse scales, which have few independent samples. Dropping
+        # the scaling by the image noise would be off by a factor of 5.
         assert_allclose(result.sigma, true_sigma, rtol=0.1)

@@ -132,9 +132,9 @@ MatrixB get_connected_multipeak(
 /// A Peak in a Footprint
 /// This class keeps track of the position and flux at the location of a
 /// local maximum in a Footprint, together with the `saddle`: the highest
-/// level at which the peak's basin connects to the basin of a brighter peak
-/// (NaN for the brightest peak in a footprint, which never joins a brighter
-/// basin). `flux - saddle` is the peak's prominence, the quantity that
+/// level at which the peak's island connects to the island of a brighter peak
+/// (NaN for the brightest peak in a footprint, which is never absorbed by a
+/// brighter one). `flux - saddle` is the peak's prominence, the quantity that
 /// `kappa` thresholds in `get_peaks`.
 class Peak {
 public:
@@ -194,11 +194,15 @@ inline int union_find(std::vector<int>& parent, int i){
 /**
  * Find the peaks in a masked image with a contrast-limited watershed.
  *
+ * The watershed runs from the top down, with no sign flip: as the level falls
+ * from the brightest pixel each local maximum emerges as an island, and
+ * islands merge where the level reaches the saddle between them.
+ *
  * Pixels inside `mask` are visited in decreasing order of value. A pixel
- * with no visited 8-neighbor is a strict local maximum and seeds a new basin
+ * with no visited 8-neighbor is a strict local maximum and seeds a new island
  * (and a peak, if it is at least `peak_thresh`). Otherwise it joins the
- * basins of its visited neighbors. When a pixel connects two basins for the
- * first time, its value is the saddle level between them: the basin with the
+ * islands of its visited neighbors. When a pixel connects two islands for the
+ * first time, its value is the saddle level between them: the island with the
  * lower maximum is absorbed into the other, and its peak is culled if its
  * prominence above that saddle, `flux - saddle`, is less than `kappa`. Because
  * pixels are processed in decreasing order every later saddle is lower, so a
@@ -248,7 +252,7 @@ std::vector<Peak> watershed_peaks(
 
     // Union-find over pixels. parent == -1 marks an unvisited pixel.
     std::vector<int> parent(n, -1);
-    // For each root, the pixel index of the basin's maximum.
+    // For each root, the pixel index of the island's maximum.
     std::vector<int> comp_max(n, -1);
     // For each pixel, the index into `candidates` of the peak it seeded, or -1.
     std::vector<int> peak_id(n, -1);
@@ -263,8 +267,11 @@ std::vector<Peak> watershed_peaks(
 
     auto value = [&](int idx) { return static_cast<double>(image(idx / width, idx % width)); };
 
-    // Merge the basins rooted at idx_a and idx_b at saddle level pixel_value; returns the new root.
-    auto merge = [&](int idx_a, int idx_b, double pixel_value) {
+    // Merge the islands rooted at idx_a and idx_b at saddle level pixel_value; returns the new root.
+    // Only `parent` and `candidates` are modified.
+    auto merge = [&parent, &candidates, &comp_max, &peak_id, &value, kappa](
+        int idx_a, int idx_b, double pixel_value
+    ) {
         const double value_a = value(comp_max[idx_a]);
         const double value_b = value(comp_max[idx_b]);
         int hi = idx_a, lo = idx_b;
@@ -306,7 +313,7 @@ std::vector<Peak> watershed_peaks(
             }
             const int root_index = union_find(parent, neighbor_index);
             if (root < 0) {
-                // First visited neighbor: pixel_index joins its basin.
+                // First visited neighbor: pixel_index joins its island.
                 parent[pixel_index] = root_index;
                 root = root_index;
             } else if (root_index != root) {
@@ -314,7 +321,9 @@ std::vector<Peak> watershed_peaks(
             }
         }
         if (root < 0) {
-            // Strict local maximum: seed a new basin.
+            // Strict local maximum: seed a new island. An island below
+            // peak_thresh has no peak but is still tracked, because two
+            // peaks can meet at their saddle through it.
             parent[pixel_index] = pixel_index;
             comp_max[pixel_index] = pixel_index;
             if (pixel_value >= peak_thresh) {
@@ -363,6 +372,9 @@ std::vector<Peak> watershed_peaks(
 // This is meant to be run on a single footprint created by
 // `get_connected_pixels`. Only pixels above `footprint_thresh` take part in
 // the watershed; with the default (-inf) every pixel does.
+//
+// Deprecated: kept only for the `lsst.scarlet.lite.detect_pybind11.get_peaks`
+// shim, and to be removed with it after v31.0.
 template <typename M>
 std::vector<Peak> get_peaks(
     const M& image,
@@ -452,10 +464,10 @@ std::vector<Footprint> get_footprints(
 
     for(int i=0; i<height; i++){
         for(int j=0; j<width; j++){
-            Bounds bounds; bounds << i, i, j, j;
+            Bounds bounds{i, i, j, j};
             get_connected_pixels(i, j, image, unchecked, footprint, bounds, footprint_thresh);
-            int subHeight = bounds[1]-bounds[0]+1;
-            int subWidth = bounds[3]-bounds[2]+1;
+            int subHeight = bounds[1] - bounds[0] + 1;
+            int subWidth = bounds[3] - bounds[2] + 1;
             if(subHeight * subWidth >= min_area){
                 MatrixB subFootprint = footprint.block(bounds[0], bounds[2], subHeight, subWidth);
                 int area = subFootprint.count();
@@ -478,13 +490,14 @@ std::vector<Footprint> get_footprints(
                     // Only add footprints that have at least one peak above the
                     // minimum peak_thresh.
                     if(!_peaks.empty() || !find_peaks){
-                        Bounds trueBounds; trueBounds << bounds[0] + y0,
-                            bounds[1] + y0, bounds[2] + x0, bounds[3] + x0;
+                        Bounds trueBounds{
+                            bounds[0] + y0, bounds[1] + y0, bounds[2] + x0, bounds[3] + x0
+                        };
                         footprints.push_back(Footprint(subFootprint, _peaks, trueBounds));
                     }
                 }
             }
-            footprint.block(bounds[0], bounds[2], subHeight, subWidth) = MatrixB::Zero(subHeight, subWidth);
+            footprint.block(bounds[0], bounds[2], subHeight, subWidth).setZero();
         }
     }
     return footprints;
@@ -496,9 +509,13 @@ std::vector<Footprint> get_footprints(
  *
  * Each peak seeds the connected component of pixels above
  * `footprint_thresh` that contains it (4-connectivity, as in
- * `get_connected_pixels`). Components not reached by any peak are
- * ignored, and a component reached by several peaks yields one
- * footprint holding all of them. The input peaks carry no watershed
+ * `get_connected_pixels`). The peaks come from the caller, not from
+ * this image's threshold, so a component can contain none of them: for
+ * example a noise blob above `footprint_thresh`, or a source the caller
+ * left out of `peaks`. Such components are ignored, and a component
+ * reached by several peaks yields one footprint holding all of them.
+ *
+ * The input peaks carry no watershed
  * information, so each resulting `Peak` records the image value at its
  * pixel and a NaN saddle.
  *
@@ -542,10 +559,10 @@ std::vector<Footprint> peaks_to_footprints(
             continue;
         }
 
-        Bounds bounds; bounds << i, i, j, j;
+        Bounds bounds{i, i, j, j};
         get_connected_pixels(i, j, image, unchecked, footprint, bounds, footprint_thresh);
-        int subHeight = bounds[1]-bounds[0]+1;
-        int subWidth = bounds[3]-bounds[2]+1;
+        int subHeight = bounds[1] - bounds[0] + 1;
+        int subWidth = bounds[3] - bounds[2] + 1;
         MatrixB subFootprint = footprint.block(bounds[0], bounds[2], subHeight, subWidth);
         int area = subFootprint.count();
         if(area >= min_area){
@@ -559,11 +576,10 @@ std::vector<Footprint> peaks_to_footprints(
                     _peaks.push_back(Peak(other[0], other[1], static_cast<double>(image(py, px))));
                 }
             }
-            Bounds trueBounds; trueBounds << bounds[0] + y0,
-                bounds[1] + y0, bounds[2] + x0, bounds[3] + x0;
+            Bounds trueBounds{bounds[0] + y0, bounds[1] + y0, bounds[2] + x0, bounds[3] + x0};
             footprints.push_back(Footprint(subFootprint, _peaks, trueBounds));
         }
-        footprint.block(bounds[0], bounds[2], subHeight, subWidth) = MatrixB::Zero(subHeight, subWidth);
+        footprint.block(bounds[0], bounds[2], subHeight, subWidth).setZero();
     }
     return footprints;
 }
